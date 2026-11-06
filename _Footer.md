@@ -1,0 +1,1 @@
+Built from [`docs/`](https://github.com/projecthailstone/hailstone-client/tree/main/docs) by `tools/sync_wiki.py`. Edit the source in the [repository](https://github.com/projecthailstone/hailstone-client), not this page.
