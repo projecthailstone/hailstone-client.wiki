@@ -212,7 +212,8 @@ of at least 20 px at 1080p, targets of at least 48 px, and every action reachabl
   set's twelve slots from the whole book, LB / RB its pages, without memorizing anything: A on a spell then A on a
   slot, or A on an empty slot then the spell; X empties a slot, Y saves; `test.book.view=sets|edit<n>|editnew`),
   loot (A loots the item, X takes it, Y its details, LB Loot All, RB Link All: every
-  item's link in the chat input), merchant, the chat log (read only, with a quick-chat list and an on-screen
+  item's link in the chat input), item details (X links the item in the chat input, as a click on its icon
+  does; B closes), merchant, the chat log (read only, with a quick-chat list and an on-screen
   keyboard: digits, letters, `' , . ?` and a row of `/ # @ % : - ! ( ) +` for slash commands, #commands, %t and the
   like; shift gives capitals and the keys' second characters, `! @ # $ % ^ & * ( )` over the digits; the windows'
   smaller keyboards, lib/keyboard.lua, have the same keys), confirmation dialogs (A / B), and Options > Gamepad (the bindings, dead zone, camera speed and
@@ -268,7 +269,9 @@ of at least 20 px at 1080p, targets of at least 48 px, and every action reachabl
   ui/settings/gamepad.txt.
 - **Social and other windows** standing in for their stock windows child by child (lib/child.lua: buttons, check
   boxes as toggles, drop-downs as a list of their choices, edit boxes typed on the on-screen keyboard, lists as
-  W.list): inspect, leadership and group mentoring, Looking for Guild (LB / RB pages), the social editor and
+  W.list): inspect, leadership and group mentoring, Looking for Guild (LB / RB pages), the social editor (each line's
+  field says what its command is; Wait after picks its /pause; More: the cooldown, Copy / Paste share text, Edit as
+  Lua; Test, which saves and presses it, Stop while it runs; Hot bar, through the slot picker) and
   Hailstone's Lua social editor (the code as lines: A types one with a row of code keys, X adds, Y deletes; or the
   text editor for a real keyboard), the address book and the ignore list (X adds a name to an open message's To;
   the mail windows' Address Book opens it), raid options, the combat abilities list (Make Hotkey goes through the
@@ -279,8 +282,8 @@ of at least 20 px at 1080p, targets of at least 48 px, and every action reachabl
   tracking.lua; shared pieces in `lib/markets.lua`): the bazaar trader (wares as slots, the price as coin buttons,
   begin / end trading, add / remove, the activity text), the bazaar search (filters as keyboard fields and pickers,
   results where A buys and Y inspects) and its purchase confirmation; the barter buyer (item, offer and buy-line
-  pages), a buyer's window and the barter search; the point and adventure merchants (buy, and a sell page with your
-  bags); the mercenary merchant, manager and info; the guild bank (bank and deposits pages, with your bags to
+  pages), a buyer's window and the barter search; the point and adventure merchants (buy, Y inspects a good, and a sell
+  page with your bags); the mercenary merchant, manager and info; the guild bank (bank and deposits pages, with your bags to
   deposit from); a guildmaster's training (X trains, Y changes the order); and tracking (con filters, options, A
   tracks). A stock edit box is a button that opens the on-screen keyboard, a drop-down a button that opens a list
   of its choices. The main menu's **Bazaar** tile opens the bazaar search. Testing: `test.show=<screen>,...`

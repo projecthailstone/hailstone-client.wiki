@@ -61,6 +61,10 @@ ack-all: the resend timeout min(1.25 rtt + 300, 8000) ms), and the UI rules the 
   the compiler from fusing operations. Example: drunkenness 64 and INT 150 give 102 at 24 bits and 101 at 53 bits.
 - `tests/mechanics_vectors_test.cpp` checks every vector record (callees mocked; the hooks replay those callees), at
   each record's precision.
+- A deliberate difference where the original never ends: shadow step (SPA 379) walks its distance down by 2 as a
+  float while it is above 5; from 2^25 up `distance - 2` can round back to `distance`, and the original's loop runs
+  for ever on that spell. Hailstone stops at the first step that leaves the distance unchanged (the loop depends on
+  the distance alone, so every base that ends in the original ends at the same step here).
 
 Vectors without a mocked-callee list (movement animation selection, old-style animation speed) are checked in
 `tests/anim_vectors_test.cpp`. The hit-by-spell vectors (`tests/hit_by_spell_vectors_test.cpp`) record every mocked
@@ -160,8 +164,9 @@ and the scripts' and plugins' frame (`mq.delay`, OnPulse), which runs once a dra
 
 Once a drawn frame, as before: the keys and clicks (a press is kept for the next step), the mouse look (it turns the
 heading directly), the camera. The camera is drawn between the last two steps (a share of the last step's move and
-turn behind), so it moves smoothly at any refresh rate, at most one step (17 ms) behind. The player's body is drawn
-eased as before (game/world_state.cpp). Movement events (the jump, the landing sound, fall damage) of all the
+turn behind), so it moves smoothly at any refresh rate, at most one step (17 ms) behind. The player's body, and the
+mount it rides, is drawn at that same place and heading (`WorldState::set_local_drawn`), not eased toward it as other
+spawns are: eased (a twelfth of a second), it trailed the camera behind the player. Movement events (the jump, the landing sound, fall damage) of all the
 frame's steps are gathered for its sounds.
 
 `game.fixed_step = 0` runs one step per drawn frame at its own time: the original's code as written, for comparing.
@@ -212,12 +217,26 @@ in the first person, overhead and chase cameras and the camera behind the player
 HOT1_1 .. HOT10_12 press bar (command - 37) / 12's buttons and HOTPAGE1_1 .. HOTPAGE10_10 turn bar
 (command - 157) / 10's page.
 
+## Mouse buttons as keys
+
+The middle button and the buttons past right (DirectInput's 2..7: middle, X1, X2 and three more) are keys. Each
+frame, at the end of __ProcessMouseEvents, FUN_0051a770 compares them with the last frame and sends a press as key
+code 0xf0 + n through HandleKeyDownEvent (the held Shift / Ctrl / Alt join it, as for a key) and a release through
+HandleKeyUpEvent, so they bind like any key and show as "MOUS MID" and "MOUS AUX1".."MOUS AUX5". FUN_0051a770
+itself checks for no window under the cursor. Hailstone passes them to the key map with the keys, so whatever holds
+the keys back (an edit box, a modal dialog, the loading screen) holds them back too. The left and right buttons are
+never keys. Hailstone reads SDL's buttons 2, 4, 5, 6, 7 and 8 as these
+(`platform::dik_from_sdl_mouse_button`). A mouse whose extra buttons its own software sends as keyboard keys was
+already bindable through those keys.
+
 ## Cameras
 
 `game/cameras.h` ports the original's cameras (EverQuest::Cameras, CDisplay::cameraType): first person (0), overhead
 (1), chase (2), user 1 and 2 (3, 4) and tether (5), plus the wheel-follow camera (6), which is this client's own camera
-behind the player (its distance the mouse wheel's; its pull-in against scenery and the gamepad's stick its own). The
-player's model is drawn in every camera but first person.
+behind the player (its distance the mouse wheel's, the gamepad's stick its own). It stops against scenery as the
+cameras 1..5 do, where the 0.25 sphere swept from the eye stops (`wheel_follow_position`); it used to step its
+distance down by a fifth until the line behind was clear, which in a small room jumped between the steps as the
+player walked. The player's model is drawn in every camera but first person.
 
 | Camera | Where it stands (each frame, on the player as drawn) | Mouse look: sideways / up-down | Keys that act |
 |---|---|---|---|
@@ -663,6 +682,34 @@ find affect slot 1600). Each record is replayed call for call against the record
   (`HitLandingResult::placed_buffs`); the spawn's slot query (vtable +0xdc) answers 0 there.
 - No stacking is checked before a cast: find_affect_slot's only caller is the hit-by-spell path, so the client
   predicts where a buff lands when OP_Action 231 arrives and the server's OP_Buff overwrites the slot.
+- Feign death by spell (SPA 74: Imitate Death, Death Peace): HitBySpell calls
+  CharacterZoneClient_StopCastAndFeignDeath @0x433b80, which ignores the spell and its base. With the spawn it clears
+  the bard twist, stops the cast (StopSpellCast(0, the casting spell)) and calls ChangePosition(0x73), which lies the
+  player down, stops auto attack and sends OP_SpawnAppearance {me, 14, 115}. The landing reports it
+  (`HitLandingResult::feigned`) and `GameConnection::land_spell_on_me` does the rest. EQEmu's SE_FeignDeath only rolls
+  the base and marks the client feigned; it sends no appearance, so the client's own is what lies the character down
+  for everyone (`tests/feign_death_spell_test.cpp`).
+
+## Kept items: Hailstone's Keep mark
+
+A deliberate difference, with no counterpart in the original: the Advanced Inventory window (Hailstone's own,
+`InventoryManagerWnd`, `ui/modern/inventorymanager.lua`; the EQ menu's row after Inventory and the inventory window's
+button) marks items Keep or Sell, by item id, so every copy of an item has the mark. Sell is the marks the merchant
+window's Sell marked sells (`eq.SellJunk`; called junk in the code and the settings). Keep is the client's own
+(`game/kept_items.h`, `GameConnection::set_item_kept`), kept per character in `kept_items.txt` in the character's
+folder. While an item is kept, or a bag holds one, the client refuses, with a line in the chat saying why and the item
+left where it is:
+
+- destroying it (the inventory window's Destroy, before its confirmation, and `destroy_cursor`);
+- dropping it on the ground (`request_drop_cursor`, before CanDrop and its confirmation, and `drop_cursor_on_ground`);
+- putting it in a trade, with a player or an NPC (`trade_drop_cursor`, which a give to an NPC goes through);
+- selling it to a merchant, a point merchant or an adventure merchant (`merchant_sell`, `point_merchant_sell`,
+  `adventure_merchant_sell`); Sell marked leaves kept items out;
+- sending it by parcel (`send_parcel`).
+
+Nothing goes to the server: the refusals are the client not sending the move, so a stock EQEmu needs nothing. Not
+covered yet: selling to a barter buyer and the bazaar trader's offers ([docs/todo.md](To-Do)). An item is marked Keep or Sell,
+not both: marking one clears the other.
 
 ## Using items
 
@@ -683,7 +730,10 @@ find affect slot 1600). Each record is replayed call for call against the record
   ftol(max(0, 270 - Alcohol Tolerance) x (1/270)f x 30 + 10) up to 200, OP_DeleteItem {slot, -1, -1}, 12079, one
   item less (else 12080); poison (42) runs `apply_poison` (below). Then the click effect (the reply's spell, else the
   item's): unless a charm's stat scale is below 1, cast with CastSpell(gem 12, the item) when nothing is being cast
-  or the profile class is Bard (potions play wave 0x95); a retarget of CastSpell's is undone. CastSpell's item checks
+  or the profile class is Bard (potions play wave 0x95); a retarget of CastSpell's is undone. That CastSpell sends
+  nothing (its send argument is 0, @0x4bff60): it sets the item's recast timer or starts the cast bar locally, while
+  the server has already cast the item on OP_ItemVerifyRequest (a second OP_CastSpell would cast an instant clicky
+  twice on EQEmu). CastSpell's item checks
   refuse with no message for an item cast: click level (block 0 +4, the wire's level2) above the level (136), an
   Attuneable item whose NoDropFlag (the header's inst_nodrop) is clear (7586), click type 4 not in a worn slot 0..22
   (179), and for types 4 and 5 CanUseItem(item, 1): class, deity, required level, race (the server extension's "all
@@ -738,6 +788,17 @@ Vectors in `tests/picking_vectors_test.cpp` (pick actor at point 2000, left-clic
   zone of the zone point numbered by its parameter has a `.s3d` or `.eqg`, or the door has an adventure id, a
   dynamic zone id or a script flag (EQEmu sends none of these and parameter -1, so its touch pads never fire);
   type 0x32 is used closed and put back to closed past its repop time. Checked live with a spear trap (30 damage).
+- Right click on a player (CEverQuest::RightClickedOnPlayer @0x536d80): a trader opens its shop and a buyer its
+  barter window; any other player is inspected with /toggleinspect on. Hailstone adds a menu in its place (a
+  deliberate difference, `game::opens_player_menu`, `app::player_menu_rows`): a mouse right click on another player
+  who is not a trader or a buyer targets them and opens a menu at the click with their name, Send Tell, Invite to
+  Group, Invite to Raid, Trade and Inspect. The rows run what the commands run (a tell begun as a click on a name
+  in chat; `/invite` and `/raidinvite` on the target, with their checks and messages; the trade request a click
+  without an item sends, an item on the cursor going into the trade; `/inspect`'s request, whatever /toggleinspect
+  says), and do nothing once the player has left. Invite to Group is greyed while we have a group invitation of our
+  own (`/invite` would accept it). Options > Interface "Player Right-Click Menu" (hailstone.ini `mouse.player_menu`,
+  on by default) switches it off; with context menus off (the ContextMenus option, or the player down) the
+  original's right click happens instead. The gamepad's Interact keeps the original's.
 - Clicked switch: trap types use the adjusted Disarm Traps (17) with key -1; a common item of type 12 is the key with
   the adjusted Pick Lock (35); any other cursor item is the key with skill 0.
 
@@ -802,6 +863,10 @@ teleport index request and wait 300, do-teleport-B 2000, zone player to bind 120
   own 29 s camp timer has run (a GM's at once); a logout before that is a disconnect, and the character stays in the
   zone link dead for `Zone:ClientLinkdeadMS` (90 s by default). The client itself goes to the camp's destination
   at once either way.
+  Deliberate difference (always on): the original refuses /camp on a mount ("You must dismount and be sitting":
+  12291, or 12292 when already sitting). Hailstone camps a mounted player from the saddle without sitting; the camp
+  holds while the player stays mounted, and getting off cancels it (12683). A stock EQEmu zone's `Handle_OP_Camp`
+  checks neither sitting nor a mount.
 - Saves (`Save` @0x52ae60): refused while interacting or with an item request pending, which sets the save counter
   to 300; DoPassageOfTime's 6 s tick counts it up and saves (kind 0xf) above 300, about every half hour.
 - Position history (`game/position_tracker.*`, OP_FloatListThing 0x46c6, which EQEmu's cheat checks expect at least
@@ -858,6 +923,32 @@ collision loads (spawns come before it, while character select's scene is still 
 frame until there is one. Only `display_position` is lowered, so the model, name, target ring, picking and the NPC
 walls follow the drawn body; `position`, which range, melee and the other rules use, keeps the server's z.
 
+Riding while illusioned (a deliberate difference, Hailstone's option `illusion_mounts`: hailstone.ini
+`game.illusion_mounts`, Options > General "Ride While Illusioned", on by default): the original's
+PlayerClient_AttachRiderToMount (game/mounts.cpp) refuses a rider whose current model has no tunic point (FUN_0058dde0;
+races 1, 367 and 522 always pass) or is a mount race drawn as the human fallback. A playable race's model passes, so in
+practice it refuses a player under an illusion: the summon mount spell lands, then fails with 5524 ("You must have both
+the Horse Models and your current Luclin Character Model enabled to summon a mount.") and the mount buff is removed.
+With the option on, the rider's model is not checked, for the local player and for other riders alike. The mount's
+model must still have a seat for the rider (`<rider code>_MOUNT01`, `CHEST03_MOUNT01` or a `RIDER` dag; the
+Skystriders' `mpg.eqg` has `CHEST03_MOUNT01`), since that is where the rider is drawn. EQEmu does not check the rider's
+race. Off, the original's checks apply.
+
+## Name sprites
+
+`draw_nameplates` (app) with `game::name_sprite_switched_on`, `name_sprite_shows_guild` and `npc_owner_line`
+(`game/combat.h`), after PlayerClient::SetNameSpriteState @0x58e2d0 and unk_PlayerClient_UpdateNameSprite @0x58f050:
+
+- Options > Display "Show Player Names" / "Show NPC Names" (hailstone.ini `display.pc_names`, `display.npc_names`;
+  `/shownames off` clears the first) switch the sprites by kind; corpses go with the NPCs.
+- The player's own name is drawn over its head as the original draws it, with the same `/shownames` parts as other
+  players' (title and suffix above 3, the last name at 2, 3, 4 and 6, the `<guild>` line at 3 and 4), and not in first
+  person, where the model is hidden. Hailstone adds a switch for it alone (a deliberate difference: Options > Display
+  "Show My Name", hailstone.ini `display.own_name`, on by default); "Show Player Names" off hides it too. Not done:
+  the original shows the title window's chosen title and suffix on the player's own sprite while that window is open.
+- Their colours are this client's, not the original's; NPC names in their consider colour are a Hailstone option
+  (`display.con_name_colour`, on by default): [docs/graphics.md](Graphics#name-plates) "Name plates".
+
 ## Chat keys, the PvP rule set, trade and group invites
 
 Vectors in `tests/chat_trade_vectors_test.cpp` (set chat input mode 1500, toggle chat input mode 1000, con level
@@ -879,6 +970,12 @@ Vectors in `tests/chat_trade_vectors_test.cpp` (set chat input mode 1500, toggle
   (LastTell_CycleIndex), only while the chat input has the keys and holds a "?tell" or "?rtarget" line
   (`game::cycle_reply`). Here they are the chat input's own Tab and Shift+Tab (the default keys; another key bound to
   them does not reach the input).
+- The active chat window (GetActiveChatWindow) is the Always Chat Here window when there is one (the chat menu's
+  item 0x2b, kept as `LockedActiveWindow`), else the one clicked last; a click into another window's input still
+  types there. A Hailstone difference: the original has no locked window until one is ticked, and unticking drops
+  it. Here the main window is locked by default (no `LockedActiveWindow` key, the locked window closed, another
+  window unticked), so Enter and '/' start a line in the main window; unticking the main window itself gives the
+  original's last-clicked behaviour (`LockedActiveWindow=-1`, kept).
 - PvP rule set (OP_LogServer +4): con levels (rules 1 / 2 / 4: below -4 / -8 / -5 levels 1, from 5 / 9 / 6 levels 7,
   else 5; every rule but 0 then clamps levels up to 5), who may attack whom (see `attack_rules.*`), CastSpell 210,
   hit-by-spell, resist debuffs x 1.5, steal, bind wound 145, invites by deity team under rule 4, the death coin rule.
@@ -897,6 +994,8 @@ Vectors in `tests/hotbutton_tracking_vectors_test.cpp` (do-hot-button 4000, hot-
   nothing; then by type (see the header). Types 2 / 3 hold an index into the Actions window's [CombatSkills] /
   [Abilities] lists, type 9 a skill id. A social (4) is only queued: the periodic update runs one line per step (after
   a line one step waits; /pause N waits N, /timer N starts the display cooldown), 120 + n runs /alternateadv act n.
+  Only the comma after a prefix is skipped, so a second prefix follows it with no space (`/timer 600,/pause 10, /cast
+  1`); after `, ` the rest is the command (`game::split_social_line`, which the social editor reads lines with too).
 - The hotbutton's mouse and menu (`game/hot_button_menu.*`): a left or quick right click on an empty button opens
   the menu unless the cursor holds something; a quick right click (on release) of a filled one activates it except on
   items; the right button held 500 ms opens it on any button. Its rows are shown or hidden by the button (not
@@ -996,7 +1095,11 @@ Vectors in `tests/hotbutton_tracking_vectors_test.cpp` (do-hot-button 4000, hot-
   bTargetCyclable set; it has no owner check, so by default it cycles pets and mercenaries too. Enhancement (option
   `tab_skip_pets`, hailstone.ini `target.skip_pets`, Options > Display "Tab Skips Pets", on by default): the NPC
   cycle (and the pad's backward cycle) leaves out a spawn whose MasterID is the local player or another player, and
-  mercenaries; an NPC's own pet stays.
+  mercenaries; an NPC's own pet stays. Enhancement (option `tab_line_of_sight`, hailstone.ini `target.line_of_sight`,
+  Options > Interface "Tab Needs Line of Sight", on by default): the NPC cycle (and the pad's backward cycle) takes
+  only the NPCs the player can see, a clear segment through the zone's collision from the player's eyes to a point 1
+  over the spawn (the abilities' and Spawn.LineOfSight's test); without the zone's collision every NPC counts as seen.
+  The PC and corpse cycles are not filtered.
 - The target's death (OP_Death, DeathReport) clears the target and turns auto attack and auto fire off. Enhancement
   (option `attack_until_xtarget_clear`, hailstone.ini `combat.attack_until_xtarget_clear`, Options > General
   "Attack Until XTarget Is Clear", off by default): auto attack stays on while the extended target list still holds
@@ -1009,6 +1112,10 @@ Vectors in `tests/hotbutton_tracking_vectors_test.cpp` (do-hot-button 4000, hot-
   target dies and such an attacker is still on the list; the latest attacker is preferred, else the first in slot
   order. Players' pets, corpses and untargetable spawns are skipped. Clearing the target by hand holds until the
   next hit, and nothing is picked while the player is dead.
+- The attack key (AUTOPRIM) and the attack buttons turn the player to the target when they turn auto attack on, as
+  the original does; `/attack` never turns the player. Enhancement (option `face_on_attack`, hailstone.ini
+  `combat.face_on_attack`, Options > General "Face Target On Attack", on by default): off, the heading is left
+  alone, which the original cannot do (`GameConnection::toggle_auto_attack` returns whether to turn).
 - XTarget role sets (the character ini's `TargetSet<n>`, CExtendedTargetWnd_ApplyRoleSetString @0x54a990): each
   listed slot is requested again, then auto hater for the slots not listed. Deliberate difference: the original
   follows the string's count however large; the client stops at the window's 20 rows.
@@ -1234,3 +1341,17 @@ The sheet's stored HP (profile +0x3394 BaseHP, which current HP adds the HP bonu
 (`LiveState::hp`), as OP_HPUpdate's value is stored there for the local player. Left at 0, current HP read 0 and the
 weight calculation's low-health slowdown applied: AGI halved (a level-60 cleric's max endurance 1614 for the
 server's 1668) and the movement frame's weight factor 0.5.
+
+The player's own HP is OP_HPUpdate's points plus the item sum (`DerivedStats::hp_bonus`), as Cur_HP and Max_HP add
+it: EQEmu sends the player its own HP without the items' HP. A server extension's vitals (`CharacterVitals`) are the
+whole value and get nothing added, and nothing is added to the current HP while the player is dead. The app tells
+the connection the item sum each in-zone frame (app/stats_ui.cpp `share_own_hp_items`; kept through the camp
+countdown, gone out of the zone), and everything that shows, reports or tests the player's current HP reads
+`net::GameConnection::own_hp`: the windows (labels 17, 18, 19 and 70, gauge 1, the ability book's HP percent, the
+developer group window's own row), the player's own spawn's HP percent (SetSpawnHP's, so `Spawn[...].PctHPs`, a self
+target and a plugin's spawn), `Me.CurrentHPs`, `Me.MaxHPs` and `Me.PctHPs`, `hailstone.player()`'s `cur_hp` /
+`max_hp`, a plugin's `NmscPlayer`, the knocked-out test (`player_down`: the mouse and the context menu, OP_Save),
+UseSkill's Cur_HP check, the fall damage report's knock-out floor, the caster's Max_HP in CastSpell and the hit
+sound's HP. The bare packet value goes below 1 while a geared player still stands, which is why none of these read
+it. The developer stats window compares its computed Max_HP with that sum. The regeneration ticks and the sheet's
+stored HP keep the packet's value (Cur_HP adds the item sum to it).

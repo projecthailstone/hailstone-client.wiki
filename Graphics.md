@@ -15,7 +15,9 @@ them; the classic path that exists stays as the `classic` look.
 
 1. `begin_frame_commands` starts the frame; the shadow cascades are drawn (`begin_shadow_cascade` ..
    `end_shadow_cascade`, depth only); `begin_scene` begins rendering into the scene target: RGBA16F colour,
-   multisampled when `display.msaa` > 1, with a depth buffer of the same sample count. Scene pipelines use
+   multisampled when `display.msaa` > 1, with a depth buffer of the same sample count (D32_SFLOAT, else a format with
+   stencil, D32_SFLOAT_S8_UINT or D24_UNORM_S8_UINT, whose barriers name the depth aspect alone: the device enables
+   `separateDepthStencilLayouts`, which every Vulkan 1.2 driver has and the GPU check requires). Scene pipelines use
    `scene_format()` and `scene_samples()`. (`begin_frame` is the two together, for callers without shadows.)
 2. `begin_overlay` ends the scene (the MSAA colour resolves into a single-sampled image and the depth's sample 0
    into a depth image as rendering ends), draws the ambient occlusion (`shaders/ao.frag`, into an R8 image) when the
@@ -29,7 +31,7 @@ them; the classic path that exists stays as the `classic` look.
 The 3D view can take a rectangle of the window (/viewport, `VkContext::set_scene_rect`): the scene targets are made at
 its size (`FrameInfo::extent`, with its place in `FrameInfo::offset`), the post pass draws into that rectangle (its
 push constant's offset gives the scene texel under each pixel) and clears the rest of the image to black; the UI still
-covers the whole window, and the app maps the nameplates, the target ring and mouse picking onto the rectangle
+covers the whole window, and the app maps the nameplates and mouse picking onto the rectangle
 (`ClientApp::view_area_`).
 
 The scene can be drawn below the view's size and upscaled (`display.render_scale`, `SceneOptions::render_scale`,
@@ -55,6 +57,15 @@ first, then the blended and additive draws.
 
 The scene target holds linear colour. The classic lighting computes in display (sRGB) values as the classic renderer does
 and converts at the end of each shader; the modern lighting computes in linear HDR.
+
+The classic lighting lights the characters with the zone's scene light (`render::classic_actor_light`, mirrored in
+`shaders/actor.frag`): the region shaders' vertex formula, with the zone's baked light where the player stands (the
+modern mode's ambient probe, `render/ambient_probe.h`) as the vertex colour and its alpha as the sky's share; none, black
+with the full share. The result stays between `kClassicActorFloor` (0.25) and 1, and a soft key light from above shapes
+the body (0.7 .. 1). This is the client's own: how the original lights its skinned models is not traced. Before, the
+characters had a fixed key light dimmed by the hour (down to 0.3 at night) whatever the zone looked like, and stood out
+nearly black against the bright baked walls of zones such as the Bazaar after dark. The doors and ground objects keep
+that hour factor.
 
 In the modern lighting, things that give off light are drawn past white so they bloom: additive particles (spells,
 fires) x `render::kParticleGlow` (2.5), lava's own light x 2.5 (`shaders/zone.frag` `emit`), the sun and moon x 4.
@@ -115,7 +126,9 @@ The flames are found in the zone's data (`assets/zone_fires.h`), in three forms 
 - An EQG zone's environment emitters, `<zone>_EnvironmentEmitters.txt` (`Name^EmitterDefIdx^X^Y^Z^[AlwaysVisible^]
   Lifespan`, positions in the zone's own frame) over `environmentemittersnew.edd`. `assets::load_zone` adds them to
   the zone's particle fixtures, pointing up, so both lightings draw them (they were not drawn at all before): torches,
-  braziers and also their smoke, mist and the like. A few classic zones have the file too (frozenshadow, lavastorm).
+  braziers and also their smoke, mist and the like. A few classic zones have the file too (frozenshadow). A
+  revamped zone loaded from its RoF2 `.s3d` (`assets::is_revamped_zone_name`: nektulos, arena...) takes none: the
+  file beside it is the live `.eqg`'s, and its torches and campfires would burn in mid-air in the old zone.
   Their flames are the definitions with a flame sprite (`FlameD.dds`, `new_flame.dds`, `new_fire.dds`, `fire01.dds`,
   `fire01_gray.dds`, `flamegray.dds`) and no "lava" in the name (nor an `mml_instance_flame` one); their hue comes from the definition's start colour
   (vald_bluetorch is FlameD.dds in 10, 10, 255), or for a grey one from its name (cob_brazier_green).
@@ -124,7 +137,9 @@ Not flames, though named like them: logs, coals and holders (`FIREWOOD`, `COALS`
 Takish's red crystal torches (`TAKTORCH01`), `YKFLAME01` (black; its fireplace's flame is the cloud on it), smoke, and
 `GENE01` sparkles. The flames from the different forms are merged, the bigger kept where one stands in another's flame
 (frozenshadow's emitters burn on its torches' meshes). A flame with none of the zone's lights within 30 units gets one
-of its own, in its hue (EQG zones such as argath and commonlands have flames and no lights).
+of its own, in its hue (EQG zones such as argath and commonlands have flames and no lights). A flame with a non-finite
+place or size, or one more than 1000 units wide or tall (a placement scaled absurdly in a broken zone file), is dropped
+before the merge: its neighbour search would walk billions of grid cells.
 
 Not yet: a torch held in a hand (its flame is a gequip particle cloud, which is not loaded) and particle clouds on
 server doors (never spawned) still show no flame.
@@ -155,15 +170,102 @@ An EQG model's emitters started by an animation (`.prt` trigger 1; [docs/formats
 starts or loops round on the actor (`ActorRenderer::drawn_playing`), after the entry's delay, and emit for about one
 play (at most 1.5 s): the run dust at the feet, swings, casts.
 
+A spell's stages play for every caster: the cast stage when OP_BeginCast arrives, the impact stage when OP_Action 231
+lands the spell, on players and NPCs alike. Stock EQEmu sends the landing only to players within `Range:SpellMessages`
+(75 units) of the struck spawn, but the begin cast within `Range:BeginCast` (200), so between the two a bystander sees
+the caster's cast stage and no impact; the original client gets no more from the server. A server owner who wants
+the impact seen from further raises that rule.
+
+Hailstone's own (the original has one spell density and an "On For" filter, SpellParticleCastFilter, which this client
+does not read): the Options window's Particles section has three more Off / Low / Medium / High choices, each scaling
+the spell particle density for the stages played from then on (`game::spell_fx_source`, `display.spell_particles_self`,
+`_players`, `_npcs`; High when unset). Your spells are the ones you cast and the ones that land on you; other
+players' and NPCs' (pets and mercenaries included) go by the caster's kind, or by the struck spawn's when the caster
+is not known.
+
 ## Radial flora
 
 The EQG heightmap zones' grass, flowers and ferns (`assets/flora.h`, placed at load as [docs/formats/eqg.md](Format-EQG) says) are
 drawn by `render::FloraRenderer` while ShowGrass is on (/showgrass, the Options window's Radial Flora): the plants
 within `kFloraReach` (400 units) of the camera, each one quad or two crossed ones standing on its foot (instanced, built
-in `shaders/flora.vert`), its picture cut out at half alpha, its top swaying by its definition's sway. They are lit per
-plant on the CPU as the smoke is (`render::particle_light`, the haze by `haze_at`; in the classic lighting the scene's
-ambient and half its sun), take the terrain's colour with `*INHERITVERTEXCOLOR`, write depth in the opaque part of the
-scene and shrink into the ground over the last fifth of the reach. They cast no shadows.
+in `shaders/flora.vert`), its picture cut out at half alpha, its top swaying by its definition's sway. In the modern
+lighting they are lit in the shaders as the zone around them is: per vertex the sky over the ground, the baked light
+of the place (the ambient probe) and the zone's point lights, per pixel the sun or moon through its shadow map (one
+filtered comparison: grass in a tree's shadow darkens with the ground), a little darker at the roots, then the haze.
+In the classic lighting each takes the scene's ambient and half its sun. They take the terrain's colour with
+`*INHERITVERTEXCOLOR`, write depth in the opaque part of the scene and shrink into the ground over the last fifth of
+the reach. They cast no shadows.
+
+**Bending** (Hailstone's own): a plant's top bends away from the feet of the spawns standing in it, out and down, the
+more the nearer (`FloraRenderer::set_pushers`: the eight spawns nearest the camera within 150 units, each round itself
+by 0.7 of its size, 3 to 12 units; a spawn more than 10 units above or below a plant does not bend it).
+
+The reach is Hailstone's Flora Distance (`display.flora_distance`, the Options window's slider, the gamepad pack's
+Grass distance): 400 to 1,200 units, 400 by default. Past 400 units a share of the plants is kept by the square of
+the distance (`render::flora_keep`: a quarter at 800, a ninth at 1,200), the same ones from frame to frame, so the
+far ring costs about what the near circle does. The tiles are filled nearest first, so when a frame reaches
+`FloraRenderer::kMaxPlants` (262,144) it is far plants that are left out. A plant is 40 bytes to the GPU a frame.
+
+## Zone flora
+
+Hailstone's own, not the original's: the classic zones have no flora, and this gives them grass without changing
+their files (`assets/zone_flora.h`, `display.zone_flora`). Their plants join the same `Zone::flora` the EQG zones'
+radial flora fills and are drawn the same way (above; /showgrass hides them, Flora Distance sets their reach).
+
+**Which rules.** A zone takes `flora/<zone>.txt` from the install folder (shipped) when there is one, else
+`flora/default.txt` when the server calls it outdoor (OP_NewZone's time type 1, 2 or 5; PEQ marks some dungeons so,
+which the cover test below keeps bare). A rules file is read line by line, and the first matching ground line wins:
+- `donor <archive>`: an EQG archive in the player's game folder whose `RadialFloraDefs.rfd` and textures give the
+  plants' shapes and pictures; several donor lines add up. The default takes `commonlands.eqg`'s, the revamped
+  Commonlands. Nothing is shipped; without its donors a zone has no flora, and a kind whose donor (or whose picture)
+  is missing is left out.
+- `ground <glob> <density> [+green|+greenish] <kind>[:<weight>]...`: plants per 100 square units on the ground
+  textures the glob matches, and their kinds by weight (a definition of the first donor that has it, or one donor's
+  as `<archive stem>/<name>`); 0 keeps a texture bare. The classic ground textures blend
+  grass into cliff, sand or a path within one picture, so `+green` keeps a plant only where the game's own texel
+  under it is clearly green (`is_green_texel`: not the water's teal, mud's olive or a dungeon's near-black), and
+  `+greenish` also takes dry and dark grass, for textures whose name says they are grass.
+- `max_slope` (degrees), `scale <min> <max>`, and `include <name>` (another file's lines in place: a zone file puts its
+  own exceptions first, then `include default`; East Commonlands adds desert plants on its sand that way).
+
+The shared files turn down built and wet surfaces by name before anything else (`bare.txt`: roofs, walls, cobbles,
+tiles, bridges, hedges, ship decks, water, lava), then take grass-named textures with `+greenish`, then turn down
+floors, rock, stone and cliffs (`stone.txt`, after the grass lines so a grass and rock blend still grows on its grass),
+then take anything else with `+green`. A `+green` texture with next to no green texels (`kMinGreenShare`) grows
+nothing at all.
+
+**Families.** Most zones take the shared Commonlands grass alone (`default.txt`). A zone of a climate with plants of
+its own includes a family file, the same lines with more kinds from more donors:
+
+| Family | Zones | Added, from |
+|---|---|---|
+| `forest` | the Faydarks, Kithicor, Nektulos, the Rathe Mountains, Misty Thicket, the Qeynos Hills, Jaggedpine, Toxxulia, Butcherblock, the Wakening Land, the Wakening's woods | ferns and small pines, `oldkithicor.eqg` |
+| `swamp` | Innothule, the Swamp of No Hope | ferns, `innothuleb.eqg`; cattails and swamp grass, `moors.eqg` |
+| `leafwoods` | the Feerrott | leafy bushes and ferns, `feerrott2.eqg` |
+| `jungle` | the Emerald Jungle, Trakanon's Teeth, Firiona Vie, Stonebrunt, the Burning Woods | jungle ferns, `arcstone.eqg`; bushes, `feerrott2.eqg` |
+| `plains` | the Karanas, the Commonlands, Lake Rathetear | flowering grass and wheat, `moors.eqg` |
+| `kunark` | the Field of Bone, the Overthere, the Frontier Mountains, the Dreadlands, Lake of Ill Omen | flowers and shrubs, `oldfieldofboneb.eqg` |
+| `luclin` | the Twilight Sea, the Grimling Forest, Tenebrous, Shadeweaver's, Hollowshade, Dawnshroud, the Maiden's Eye, Shar Vahl, Katta Castellum, Sanctus Seru | shrubs, plants and shade grass, `mistythicket.eqg` |
+| `growth` | the Plane of Growth | tall flowering grass and ferns, `arcstone.eqg`; flowering grass, `moors.eqg` |
+
+
+**Where.** On level ground (45 degrees by default) of a drawn, opaque or cut-out surface: not the invisible collision
+surfaces, nor the translucent water. Not in water, lava or a zone line, nor on the water's surface (the region just
+under the foot). Not where the zone's own drawn terrain lies overhead: a dungeon's ceiling, a roof, a bridge, an
+overhang. The outdoor zones' invisible collision ceiling and cloud layers do not count, and neither do the placed
+objects, so grass grows under the trees. Each plant takes the colour of the ground texel it stands on (the classic
+outdoor vertices carry none).
+
+**When.** The zone keeps the ground triangles that may grow plants, split into pieces of at most a quarter tile, binned
+by 128-unit tile (`assets::ZoneFloraGrower`); the renderer grows the tiles within reach as they come into it, nearest
+first and for at most 3 ms a frame, and lets go of those well past it. Each piece's plants come from its own seeded
+sequence, so a tile grows the same plants every time and a zone costs memory by the reach, not by its size (South
+Karana would hold some 6.5 million plants at once). Setting a zone up takes some 10 to 30 ms at load.
+
+They are looks only: collision, line of sight, the navigation mesh and picking do not see them.
+`tools/florascan GAME_DIR flora ZONE...` lists, per zone, the rules it takes and the plants on each ground texture
+(`--masks DIR` writes each texture with what `+green` turns down darkened, `--sample N` some plants' feet for the
+viewer's `--pos`): the way to check a rules change over every zone.
 
 ## Spell bolts and comets
 
@@ -199,11 +301,39 @@ sends them; most of these spells have no projectile in the classic client at all
 The spell's cast and impact particles still play. Viewer: `--spell-bolt ID` throws a spell's projectile
 across the view every 2.5 s (`--lighting modern`).
 
+## The target ring
+
+The ring at the current target's feet (`render/target_ring_renderer.h`, `shaders/target_ring.frag`; its rules in
+`game/target_indicator.h`). Which ring shows, its colour and alpha (the default UI's TargetIndicator.ini section for
+the target's con) and its radius follow the original; how it is drawn and how it moves are Hailstone's own (the
+original turns four UV-animated circles).
+
+It is a decal on the scene's depth, drawn just after `VkContext::begin_translucent` (the classic lighting, which has
+no other use for the depth copy, takes it for the ring when there is one). A box round the ring, from 1 + 0.6 radii
+below the feet to as far above, is drawn without culling or depth test; the fragment shader keeps its far faces and
+rebuilds each pixel's scene point from the depth copy. A surface less than 60 degrees from level within that height of
+the feet takes the ring, so it follows the ground, slopes and steps, and anything standing in front of it hides it: a
+leg or a wall is not level, a head is out of range. Elsewhere the ring is a level one at the feet, shown where it lies
+in front of the scene (a target swimming or in the air, the part reaching over a ledge); behind the scene it shows only
+with **Target Ring Through Models** (`display.target_ring_xray`, off by default), at a fifth of its strength.
+
+The look: a soft band (half width 6 % of the radius, 0.15 to 0.5 units) with a wider halo, its core past 1 by the
+**Glow** (`display.target_ring_glow`, 0 .. 100, default 50: up to 1.4 past, 0.7 by default) so the bloom finds it; dashes on an inner track, about one per unit and a half of radius (12 to 48), turning slowly; a
+chevron outside the band where the target faces. With **Target Ring Cues** (`display.target_ring_cues`, on by
+default) a second ring sweeps in from 1.6 radii over 0.35 s when the target changes, and while the player's auto
+attack is on the dashes turn about four times as fast and the band pulses at 1.25 Hz. The haze fades it with distance
+as it does the spell bolts.
+
+Options > Display "Target Ring" also sets the colour for each con, Gray to Red, in the colour picker
+(`display.target_ring_color.<Section>`, RRGGBB, the ini's section names; Default Colors erases them and the ini's
+colours come back), and the **Opacity**, 25 .. 200 % of the section's alpha (`display.target_ring_opacity`, at most
+opaque). The free-target sections are not the player's to colour (`game::apply_ring_colors`).
+
 ## Loading screen
 
 The classic client leaves its loading screen only when everything it shows is built. Here the zone, its objects and doors, the sky and the flora are built before the zone-in ends (`load_zone`, on the
 main thread while the session's own thread keeps acknowledging), but some things are only built as the world is
-first drawn: the spawns' appearances, built on a worker thread and put up a few milliseconds' worth a frame (`ActorRenderer::kBuildBudgetMs`, drawn undressed until then), the
+first drawn: the spawns' appearances, built on a worker thread and put up a few milliseconds' worth a frame (`ActorRenderer::kBuildBudgetMs`, drawn undressed until then; a look no spawn has worn for five minutes is freed, mesh and GPU buffers but not its shared textures, so a hub's comings and goings do not keep every look until the zone changes: `render/look_eviction.h`), the
 light shadow cubes one a frame, and the UI pack's in-game windows and the data the server sends with the zone-in
 (buffs, stats, chat). Leaving the loading screen at the zone-in showed all of them arriving over the first second or
 three.
@@ -375,8 +505,10 @@ intensity; updated every frame, in every zone type, with or without a sky):
   up to 128/512 (three quarters of them) or 128 to 256/512 the rest, at (1 - r1)^2 of MaxSpeed. Its ground is the first
   surface a line from 1200 units above it to 500 below meets (`CollisionMesh::first_hit`: transparent surfaces
   ignored, passable ones hit, back faces skipped), so drops stop on roofs and tree tops and never reach the ground
-  under them. Here back faces are hit too (unlike the classic client): a roof with nothing over it, such as the East
-  Commonlands tunnel's under a mountain with no top, would otherwise let the rain through to the floor. A drop that lands on ground whose normal z is at most 0.8 never splashes again. Landed columns farther
+  under them. Here back faces below the drop are hit too (unlike the classic client): a roof with nothing over it, such
+  as the East Commonlands tunnel's under a mountain with no top, would otherwise let the rain through to the floor.
+  Only below it: a zone's ceiling facing down over the sky (East Commonlands' at z 719) would otherwise be the ground
+  of every drop, which would land as it started, and no rain or snow would be seen at all. A drop that lands on ground whose normal z is at most 0.8 never splashes again. Landed columns farther
   than 200 units from the camera are let go. p is the server's intensity x 0.01 (1..10 gives 0.01..0.10), moving at
   0.25 a second, so intensity 5 is 375 drops a second.
 - **Colour:** each particle a random blend of the sky's two precipitation colours for its kind (CSky +0x38: the
@@ -390,7 +522,11 @@ intensity; updated every frame, in every zone type, with or without a sky):
   shows the rain plainly. The modern lighting stretches each upright streak over the distance its drop falls in
   0.08 s (about 5 units at full speed, as a camera's motion blur), draws it at least 1.5 pixels wide, and has the
   precipitation manager start three times as many drops (its spawn rate; the 7500-particle pool and the column reuse
-  are the original's). The classic lighting keeps the original's.
+  are the original's). The snowflakes, 0.15 units across and in each frame of their atlas a thin outline (about 8 %
+  of it opaque), are a pixel or two a few units off, where the texture's small mips average the outline away: the
+  modern style draws a facing particle at least 2.5 pixels across both ways, and below 8 pixels of its own size fades
+  it into a soft round dot (fully a dot at 4), so the falling snow shows as specks. The classic lighting keeps the
+  original's.
 
 - **The world (modern, `WeatherLook`):**
   - **Transitions:** the original's precipitation reaches the server's intensity within a second; the look eases it.
@@ -664,10 +800,15 @@ specks against the sky.
   sampled with a 1.5-texel normal offset and 3 x 3 hardware-filtered comparisons, fading out over the last 15 %. The
   sun term of the zone, character and object shaders is multiplied by it.
 
-- **Ambient occlusion** (`shaders/ao.frag`, `render/vk_context.h` AoView): after McGuire et al.'s scalable AO, on
+- **Ambient occlusion** (`shaders/ao.frag`, `shaders/ao_kernel.glsl`, `render/vk_context.h` AoView): after McGuire et al.'s scalable AO, on
   the resolved depth: view positions rebuilt from the reverse-Z projection terms, the normal from the nearer
   neighbour on each axis, 12 samples on a spiral within 4 world units (more smears the ground under characters) (at most a tenth of the screen height),
-  turned by a 4 x 4 ordered pattern; the post pass averages the 4 x 4 block weighted by depth and darkens the scene
+  turned by a 4 x 4 ordered pattern; each sample takes the bounded angular kernel (cubic distance falloff times the
+  sample's horizon above the surface), and at close range the kernel's world-space radius shrinks to the pixel cap's
+  own world size, so near samples cannot darken out of proportion. An angular bias of 0.1 keeps almost coplanar
+  samples from shadowing themselves. The samples' shade is scaled by AoView's intensity 12 over the 12 samples: the
+  bounded kernel weighs a mid-range sample less than the old one (whose weight grew as 1/|v|, which blotched the
+  near ones black), and 12 keeps a contact corner's shade near the old depth (tests/lighting_test.cpp). The post pass averages the 4 x 4 block weighted by depth and darkens the scene
   by it (strength 0.85) before the exposure. Applied to everything, not to the ambient alone (there is no depth
   prepass), so it is kept to contact shadows.
 
@@ -872,6 +1013,12 @@ At run time:
 - `display.material_maps` (on by default) and the viewer's `--no-material-maps` turn the maps off.
 - Every viewer, the model viewer too, takes `--textures`.
 
+## Name plates
+
+NPC names are drawn in the spawn's consider colour (`game::con_rgb` of `game::con_level`, the colour Hailstone's target plate already uses) instead of this client's yellow (255, 220, 120). Mercenaries keep their blue and corpses stay grey, while other players' names stay light blue. This is a deliberate difference (Hailstone option `con_name_colour`, Options > Display, `hailstone.ini` `display.con_name_colour`, default on); turning it off restores the yellow for NPC names. The target keeps its consider colour in both settings.
+
+Neither colour is the original's: PlayerClient::SetNameSpriteTint gives every NPC but a mercenary one fixed tint (0xad, 0xb8, 0x17) and only flashes the target's toward white; the con-coloured target plate is Hailstone's look too (`draw_nameplates`). Which name sprites are drawn, and their parts: [docs/mechanics.md](Mechanics#name-sprites) "Name sprites".
+
 ## Settings
 
 In `hailstone.ini`, and in the Options window (`ui/modern/options.lua`, this client's own window: its Display and
@@ -892,6 +1039,11 @@ viewer (`--zone`, `--model`) takes `--msaa`, `--tonemap`, `--exposure`, `--rende
 | `display.ao` | 0, 1 | 1 | screen-space ambient occlusion; modern only; viewer `--no-ao` |
 | `display.distance_blur` | 0, 1 | 1 | the far distance's slight blur; modern only |
 | `display.neighbour_zones` | 0, 1 | 1 | the zone past an outdoor zone line drawn in the distance (Neighbour zones); modern only; `/neighbourzones [on \| off]` |
+| `display.target_ring_cues` | 0, 1 | 1 | the target ring's sweep on a new target and pulse while attacking (Target Ring Cues; The target ring) |
+| `display.target_ring_xray` | 0, 1 | 0 | the target ring's hidden part showing faintly through what stands in front (Target Ring Through Models) |
+| `display.target_ring_color.<Section>` | RRGGBB | (TargetIndicator.ini's) | the target ring's colour for a con, Trivial .. Deadly (Target Ring) |
+| `display.target_ring_opacity` | 25 .. 200 | 100 | the target ring's alpha, in % of its con's |
+| `display.target_ring_glow` | 0 .. 100 | 50 | how bright the target ring's core shines |
 | `display.bloom` | 0 .. 1 | 0.5 | bright light spreading into its surroundings; modern only; viewer `--bloom N` |
 | `display.brightness` | -0.2 .. 0.2 | 0 | added after the tonemap, in display values (the UI is not graded) |
 | `display.contrast` | 0.5 .. 1.5 | 1 | around mid grey, after the tonemap |
@@ -903,6 +1055,8 @@ viewer (`--zone`, `--model`) takes `--msaa`, `--tonemap`, `--exposure`, `--rende
 | `display.vsync` | off, on, adaptive | on | the present mode: immediate (else mailbox), FIFO, FIFO relaxed; FIFO when the surface lacks one |
 | `display.max_fps` | 0, 10 .. 1000 | 0 | frame cap (0 none); `--max-fps` takes precedence |
 | `display.background_fps` | 0, 10 .. 1000 | 0 | frame cap while another window has the focus (0: as `display.max_fps`) |
+| `display.flora_distance` | units, 400 .. 1200 | 400 | how far the flora is drawn (Radial flora) |
+| `display.zone_flora` | on, off | on | Hailstone's flora for zones with a rules file (Zone flora), read as each zone loads |
 | `display.texture_folder` | pack name, absolute folder, off | `textures/default` | replacement textures (Texture overrides), read as each zone loads |
 | `display.fov` | fov units | none | the camera's field of view in 512ths of a circle (none: the classic 90, 63.3 degrees across below an aspect of 2); the Options window shows degrees, 45 .. 120 |
 | `ui.scale` | percent, 0 | 0 | the UI's scale (0: the display's); read at start-up; `--ui-scale` takes precedence |
