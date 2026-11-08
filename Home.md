@@ -12,7 +12,7 @@ These pages are built from the repository's `docs/` folder by `tools/sync_wiki.p
 
 - [The Hailstone folder](Folder-Layout)
 - [Gamepad support and the gamepad UI](Gamepad)
-- [Add-ons: scripts and plugins from GitHub](Add-ons)
+- [Add-ons: scripts, plugins and tools from GitHub](Add-ons)
 - [The updater](Updater)
 - [Web pages and the in-game browser](Browser)
 - [Navigation](Navigation)

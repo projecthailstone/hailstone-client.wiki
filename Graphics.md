@@ -52,8 +52,9 @@ not whenever the surface's `currentExtent` differs from the window's size.
 In the modern lighting the scene is split for the water. The zone's opaque draws (`render::ZonePhase::Opaque`, with
 the water held back), the placed objects and the characters go first. `begin_translucent` then ends rendering and
 copies the resolved colour and depth (sample 0) into images that `shadow_set()` binds as 1 and 2. Drawing then goes
-on into the same targets (stored and loaded, the multisampled ones too) with `ZonePhase::Translucent`: the water
-first, then the blended and additive draws.
+on into the same targets (stored and loaded, the multisampled ones too): the grass (opaque, but left out of the copies
+so the target ring lies on the ground under it), then `ZonePhase::Translucent`: the water first, then the blended and
+additive draws.
 
 The scene target holds linear colour. The classic lighting computes in display (sRGB) values as the classic renderer does
 and converts at the end of each shader; the modern lighting computes in linear HDR.
@@ -175,6 +176,13 @@ lands the spell, on players and NPCs alike. Stock EQEmu sends the landing only t
 (75 units) of the struck spawn, but the begin cast within `Range:BeginCast` (200), so between the two a bystander sees
 the caster's cast stage and no impact; the original client gets no more from the server. A server owner who wants
 the impact seen from further raises that rule.
+
+Hailstone's own: a spell that lands with no OP_BeginCast before it also gets the cast stage at its source, when its
+first OP_Action arrives, so an item, weapon or augment proc looks like a cast of the same spell. Stock EQEmu begins
+a buff's proc with an OP_BeginCast (cast time 0) but not those (`Mob::TryWeaponProc`); the original plays only the
+impact for them (`EQPlayer::TriggerSpellEffect`). An OP_Action counts as a cast's landing for 3 s after its
+OP_BeginCast's cast time; a bard song's pulses get no cast stage. The proc's bolt or comet, in the modern lighting,
+leaves at the landing as another's spell's does.
 
 Hailstone's own (the original has one spell density and an "On For" filter, SpellParticleCastFilter, which this client
 does not read): the Options window's Particles section has three more Off / Low / Medium / High choices, each scaling
@@ -308,8 +316,9 @@ The ring at the current target's feet (`render/target_ring_renderer.h`, `shaders
 the target's con) and its radius follow the original; how it is drawn and how it moves are Hailstone's own (the
 original turns four UV-animated circles).
 
-It is a decal on the scene's depth, drawn just after `VkContext::begin_translucent` (the classic lighting, which has
-no other use for the depth copy, takes it for the ring when there is one). A box round the ring, from 1 + 0.6 radii
+It is a decal on the scene's depth, drawn after `VkContext::begin_translucent` (the classic lighting, which has no
+other use for the depth copy, takes it for the ring when there is one). The copy is taken before the grass is drawn,
+so the ring lies on the ground and is drawn over the blades; traced over the blades themselves it broke into a coil. A box round the ring, from 1 + 0.6 radii
 below the feet to as far above, is drawn without culling or depth test; the fragment shader keeps its far faces and
 rebuilds each pixel's scene point from the depth copy. A surface less than 60 degrees from level within that height of
 the feet takes the ring, so it follows the ground, slopes and steps, and anything standing in front of it hides it: a
@@ -950,7 +959,11 @@ logs how many textures it replaced.
 ### Built packs (tools/texpack)
 
 `texpack` and `tools/texpack/upscale.py` build an HD pack of every texture in the player's own asset folder. The
-pack is derived from the game's files, so it is built on each machine and never shipped.
+pack is derived from the game's files, so it is built on each machine and never shipped. Hailstone Texture Studio
+(projecthailstone/hailstone-texstudio, a tool add-on: [docs/addons.md](Add-ons#tools) "Tools") does the same in one program with a
+window, on any GPU through ncnn's Vulkan compute, with no Python to install; the rules below are its too
+(`src/texpack`, which `texpack` and the studio share: the scan, the upscale rules behind `texpack::Model`, the
+three-stage build and the pack's files).
 
 1. `texpack export ASSETDIR WORK` writes each distinct texture once, keyed by `texture_content_hash` of its file:
    61,474 in the RoF2 install (from 2,709 archives, in about a minute). It writes `WORK/src/<hash>.png` upright, with
@@ -1019,6 +1032,16 @@ NPC names are drawn in the spawn's consider colour (`game::con_rgb` of `game::co
 
 Neither colour is the original's: PlayerClient::SetNameSpriteTint gives every NPC but a mercenary one fixed tint (0xad, 0xb8, 0x17) and only flashes the target's toward white; the con-coloured target plate is Hailstone's look too (`draw_nameplates`). Which name sprites are drawn, and their parts: [docs/mechanics.md](Mechanics#name-sprites) "Name sprites".
 
+The plates are a 2D overlay. Each name is drawn through a pipeline of ours (`app/nameplate_layer.h`, `shaders/plate_depth.*`) that compares its pixels with the current frame's scene depth (`VkContext::overlay_depth_view`, the depth the AO reads). Where a surface lies more than 3 units nearer than the plate's head, its text is occluded and not drawn. Walls, objects, doors and characters can occlude a name; a pole or wall edge affects only the covered pixels. The target's name is tested too, unless the option `target_plate_through_walls` (Options > Display "Target Name Through Walls", `display.target_plate_through_walls`, default off) is on: then it is shown behind any geometry, a sight of the target the original does not give. The depth test is Hailstone's own rendering rule. It replaces the earlier CPU test, a line of sight from the camera to the head point through the zone's collision mesh (terrain and placed objects only): that hid a name as a whole, the target's too, when the one point was blocked, and drew it over everything when it was not.
+
+Where geometry hides a name its pixels are dropped; there is no ghost in the client. The viewer's `--plate-test-ghost A` can still draw the test names behind the scene with an alpha A (the shader's `extra.x`). The overlap fade is the option `plate_overlap_fade` (Options > Display "Fade Overlapping Names", `display.plate_overlap_fade`, default on); off, every name is drawn at full alpha, still nearer over farther.
+
+Every name stays at its natural projected head position. There is no stacking, distance fade, height timer or runtime tuning command in this version.
+
+Names that overlap each other are drawn from the farthest to the nearest, so the nearer lies over the farther (a deliberate difference; the original's name sprites sort by depth and nothing more). What a nearer box covers fades to `game::kPlateCoveredAlpha` (0.1), by the largest share of its box that one nearer box covers: nothing under `game::kPlateFadeFrom` (10 %), all of it from `game::kPlateFadeTo` (20 %), smoothstep between (`game/nameplate_overlap.h`). The alpha follows its goal smoothly (tau 0.3 s). The target is never faded and stays at its projected head at full alpha.
+
+The target's highlight (the dark plate, the edge in its colour and the bobbing marker) is the option `target_plate_highlight` (Options > Display "Highlight Target Name", `display.target_plate_highlight`, default on); off, the target's name is plain in its colour. If the pipeline cannot be made (a missing shader) the log says so and the names are drawn over the scene. Offline check (the zone viewer, no server; needs a GPU, a display and the game folder, so not in `hailstone_tests`): `tools/probe_test.py --hailstone build/hailstone/hailstone --game-dir DIR` runs the viewer twice in the Bazaar. `--plate-test` draws test names (magenta) through the same `NameplateLayer` as the client, each placed from the CPU's rays into the zone (`app/plate_test.h`) so that it is known what the scene should do to it: in front of everything it covers, behind it all, or in between. `--plate-test-no-depth` draws the same names with no depth test. The script counts the magenta pixels of each name in both screenshots: a front name must keep 95 % of them, a behind name lose all but 2 %, a partial one lose some. The CPU side is in `tests/plate_test_test.cpp`.
+
 ## Settings
 
 In `hailstone.ini`, and in the Options window (`ui/modern/options.lua`, this client's own window: its Display and
@@ -1057,7 +1080,8 @@ viewer (`--zone`, `--model`) takes `--msaa`, `--tonemap`, `--exposure`, `--rende
 | `display.background_fps` | 0, 10 .. 1000 | 0 | frame cap while another window has the focus (0: as `display.max_fps`) |
 | `display.flora_distance` | units, 400 .. 1200 | 400 | how far the flora is drawn (Radial flora) |
 | `display.zone_flora` | on, off | on | Hailstone's flora for zones with a rules file (Zone flora), read as each zone loads |
-| `display.texture_folder` | pack name, absolute folder, off | `textures/default` | replacement textures (Texture overrides), read as each zone loads |
+| `display.extra_shields` | on, off | on | a deliberate difference: shields RoF2 does not list (`game::is_shield_model`, [docs/formats/characters.md](Format-Characters) "Held items") go on the shield point, not in the hand; read at start-up |
+| `display.texture_folder` | pack name, absolute folder, off | `textures/default` | replacement textures (Texture overrides): the folder indexed at start, its files read as each zone loads; the Options window's Textures section (from the next start) and Hailstone Texture Studio set it |
 | `display.fov` | fov units | none | the camera's field of view in 512ths of a circle (none: the classic 90, 63.3 degrees across below an aspect of 2); the Options window shows degrees, 45 .. 120 |
 | `ui.scale` | percent, 0 | 0 | the UI's scale (0: the display's); read at start-up; `--ui-scale` takes precedence |
 
