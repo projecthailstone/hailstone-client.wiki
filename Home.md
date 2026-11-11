@@ -29,6 +29,7 @@ These pages are built from the repository's `docs/` folder by `tools/sync_wiki.p
 ## Project
 
 - [Hailstone: plan](Plan)
+- [Code overview](Code-Overview)
 - [To do](To-Do)
 - [Known gaps](Known-Gaps)
 - [Contributing](Contributing)

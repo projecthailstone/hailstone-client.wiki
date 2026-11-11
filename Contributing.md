@@ -17,7 +17,7 @@ Security problems go through [SECURITY.md](https://github.com/projecthailstone/h
 
 ## Before you start
 
-- Read [docs/plan.md](Plan) (goals and architecture), [docs/todo.md](To-Do) (what is open) and [docs/unknowns.md](Known-Gaps) (what is guessed). Pick work from the to-do list, or open an issue first for anything large, so effort is not duplicated.
+- Read [docs/plan.md](Plan) (goals and architecture), [docs/code-overview.md](Code-Overview) (where everything is), [docs/todo.md](To-Do) (what is open) and [docs/unknowns.md](Known-Gaps) (what is guessed). Pick work from the to-do list, or open an issue first for anything large, so effort is not duplicated.
 - The rules that shape every change:
   - **Faithful mechanics, modern graphics.** Game rules follow the original RoF2 client; rendering does not have to look like it.
   - **No guessing.** Behaviour you cannot confirm is recorded in [`docs/unknowns.md`](Known-Gaps) rather than invented.

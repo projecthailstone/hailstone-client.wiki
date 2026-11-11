@@ -23,6 +23,7 @@
 **Project**
 
 - [Plan](Plan)
+- [Code Overview](Code-Overview)
 - [To Do](To-Do)
 - [Known Gaps](Known-Gaps)
 - [Contributing](Contributing)
