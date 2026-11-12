@@ -10,6 +10,7 @@ These pages are built from the repository's `docs/` folder by `tools/sync_wiki.p
 
 ## Playing
 
+- [Commands and shortcuts](Commands-and-Shortcuts)
 - [The Hailstone folder](Folder-Layout)
 - [Gamepad support and the gamepad UI](Gamepad)
 - [Add-ons: scripts, plugins and tools from GitHub](Add-ons)
@@ -20,6 +21,7 @@ These pages are built from the repository's `docs/` folder by `tools/sync_wiki.p
 ## Scripting and UI
 
 - [Plugins, MacroQuest Lua scripts and the server's rules](Plugins-and-Scripts)
+- [Scripting and plugin reference](Scripting-Reference)
 - [Developer UI](Developer-UI)
 
 ## Server owners

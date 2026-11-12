@@ -4,6 +4,7 @@
 
 **Playing**
 
+- [Commands and Shortcuts](Commands-and-Shortcuts)
 - [Folder Layout](Folder-Layout)
 - [Gamepad](Gamepad)
 - [Add ons](Add-ons)
@@ -14,6 +15,7 @@
 **Scripting and UI**
 
 - [Plugins and Scripts](Plugins-and-Scripts)
+- [Scripting Reference](Scripting-Reference)
 - [Developer UI](Developer-UI)
 
 **Server owners**
