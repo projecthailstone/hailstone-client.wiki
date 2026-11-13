@@ -11,6 +11,7 @@
 - [Updater](Updater)
 - [Browser](Browser)
 - [Navigation](Navigation)
+- [Isometric Camera](Isometric-Camera)
 
 **Scripting and UI**
 

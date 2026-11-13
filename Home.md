@@ -17,6 +17,7 @@ These pages are built from the repository's `docs/` folder by `tools/sync_wiki.p
 - [The updater](Updater)
 - [Web pages and the in-game browser](Browser)
 - [Navigation](Navigation)
+- [Isometric camera](Isometric-Camera)
 
 ## Scripting and UI
 
