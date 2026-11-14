@@ -61,3 +61,5 @@
 - [Wiki](Wiki)
 - [Research External Resources](Research-External-Resources)
 - [Research Plugin v2 Inventory](Research-Plugin-v2-Inventory)
+- [Research Shared Asset Memory](Research-Shared-Asset-Memory)
+- [Research Shared GPU Memory](Research-Shared-GPU-Memory)
