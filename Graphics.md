@@ -281,23 +281,27 @@ far ring costs about what the near circle does. The tiles are filled nearest fir
 
 Hailstone's own, not the original's: the classic zones have no flora, and this gives them grass without changing
 their files (`assets/zone_flora.h`, `display.zone_flora`). Their plants join the same `Zone::flora` the EQG zones'
-radial flora fills and are drawn the same way (above; /showgrass hides them, Flora Distance sets their reach).
+radial flora fills (/showgrass hides them, Flora Distance sets their reach). The grass is a lawn the client builds
+itself, no game asset (below); ferns, flowers and bushes from donor EQG archives are scattered over it and drawn as
+the radial flora is (above).
 
 **Which rules.** A zone takes `flora/<zone>.txt` from the install folder (shipped) when there is one, else
 `flora/default.txt` when the server calls it outdoor (OP_NewZone's time type 1, 2 or 5; PEQ marks some dungeons so,
 which the cover test below keeps bare). A rules file is read line by line, and the first matching ground line wins:
 - `donor <archive>`: an EQG archive in the player's game folder whose `RadialFloraDefs.rfd` and textures give the
-  plants' shapes and pictures; several donor lines add up. The default takes `commonlands.eqg`'s, the revamped
-  Commonlands. Nothing is shipped; without its donors a zone has no flora, and a kind whose donor (or whose picture)
-  is missing is left out.
-- `ground <glob> <density> [+green|+greenish] <kind>[:<weight>]...`: plants per 100 square units on the ground
-  textures the glob matches, and their kinds by weight (a definition of the first donor that has it, or one donor's
-  as `<archive stem>/<name>`); 0 keeps a texture bare. The classic ground textures blend
+  scattered plants' shapes and pictures; several donor lines add up. Nothing is shipped; a kind whose donor (or
+  whose picture) is missing is left out, and the lawn needs none (the default names no donor).
+- `ground <glob> <density> [+green|+greenish] [lawn] [<kind>[:<weight>]...]`: on the ground textures the glob
+  matches, the lawn when the line says `lawn`, and `<density>` plants per 100 square units of the kinds by weight (a
+  definition of the first donor that has it, or one donor's as `<archive stem>/<name>`); a density of 0 and no lawn
+  keeps a texture bare. The classic ground textures blend
   grass into cliff, sand or a path within one picture, so `+green` keeps a plant only where the game's own texel
   under it is clearly green (`is_green_texel`: not the water's teal, mud's olive or a dungeon's near-black), and
   `+greenish` also takes dry and dark grass, for textures whose name says they are grass.
-- `max_slope` (degrees), `scale <min> <max>`, and `include <name>` (another file's lines in place: a zone file puts its
-  own exceptions first, then `include default`; East Commonlands adds desert plants on its sand that way).
+- `max_slope` (degrees), `scale <min> <max>` (the scattered plants' sizes), `lawn_height <min> <max>` (the lawn's
+  blades, 1.8 to 3 units by default; the grasslands' grow 2.4 to 4), and `include <name>` (another file's lines in
+  place: a zone file puts its own exceptions first, then `include default`; East Commonlands adds desert plants from
+  `commonlands.eqg` on its sand that way).
 
 The shared files turn down built and wet surfaces by name before anything else (`bare.txt`: roofs, walls, cobbles,
 tiles, bridges, hedges, ship decks, water, lava), then take grass-named textures with `+greenish`, then turn down
@@ -305,8 +309,9 @@ floors, rock, stone and cliffs (`stone.txt`, after the grass lines so a grass an
 then take anything else with `+green`. A `+green` texture with next to no green texels (`kMinGreenShare`) grows
 nothing at all.
 
-**Families.** Most zones take the shared Commonlands grass alone (`default.txt`). A zone of a climate with plants of
-its own includes a family file, the same lines with more kinds from more donors:
+**Families.** Most zones take the lawn alone (`default.txt`). A zone of a climate with plants of its own includes a
+family file, the same lines with kinds from donors scattered sparsely over the lawn (about 0.4 to 1 plant per 100
+square units):
 
 | Family | Zones | Added, from |
 |---|---|---|
@@ -319,6 +324,38 @@ its own includes a family file, the same lines with more kinds from more donors:
 | `luclin` | the Twilight Sea, the Grimling Forest, Tenebrous, Shadeweaver's, Hollowshade, Dawnshroud, the Maiden's Eye, Shar Vahl, Katta Castellum, Sanctus Seru | shrubs, plants and shade grass, `mistythicket.eqg` |
 | `growth` | the Plane of Growth | tall flowering grass and ferns, `arcstone.eqg`; flowering grass, `moors.eqg` |
 
+
+**The lawn.** An even carpet rather than plants scattered at random: the ground is cut into world-aligned squares
+of `kLawnCell` (3.2 units, 40 to a tile), and each square whose centre lies over ground that grows a lawn (the
+tests below, at that centre; `+green` by the majority of five texels, the centre's and four half a square out, so a
+texture blending grass into dirt texel by texel grows no speckle) holds one patch of blades, at the ground's height
+and slope there. Each square goes to
+exactly one ground triangle, so the patches meet without gaps or overlaps. A patch takes the colour of the ground
+texel at its centre; its height wanders slowly over the zone between `lawn_height`'s two values (smooth value noise
+on a 48-unit lattice, `assets::lawn_height_noise`), not patch by patch. Where the lawn meets bare ground (a path, a
+road, a texture `+green` turns down) it tapers over three squares (`lawn_edge_factor`: 0.55 of the height beside it),
+so it does not end in a wall along a texture's straight border, and a patch with fewer than three of its eight
+neighbours grown is dropped (a lone tuft); a tile grows its neighbours' squares within three of its edge to see them,
+then drops them.
+
+The blades are built in `shaders/lawn.vert`, without a texture (`render::FloraRenderer`'s second pipeline): a
+patch's square holds a grid of blades, one jittered in each cell, so the cover is even. A blade is a tapered strip
+of a few pieces ending in a point, standing on the ground across the patch (its slope), curving over as it rises, a
+little taller or shorter, combed: it leans 0.4 to 0.65 of its height the way a slowly turning field over the zone
+points (broad swathes lying together), a little off it, its flat side to the way it leans; leaning
+with the scene's wind as gusts roll across the zone (the zone's plants' wind, `SceneLighting::wind`: gentle in fair
+weather, hard in a storm) and fluttering a little, and bent away from the spawns walking through it like the other
+plants. `shaders/lawn.frag` gives it the ground's hue with its brightness held within a band (a pale or dark texel
+makes no pale or dark patch), darker at the roots and brighter and warmer towards the tip; in the modern lighting it
+is lit as the radial flora is, with its face's normal turned most of the way up (the lawn is lit like the ground
+under it, not blade by blade) and some light through it when the sun is behind it. It casts no shadow.
+
+By distance (`render::kLawnLods`): within 45 units 49 blades a patch of three pieces each, to 140 units 16 of three,
+past that 9 single triangles, each level's blades wider so a patch keeps its cover. Past 400 units every second patch
+each way is kept, past 800 every fourth (`lawn_stride`), each as wide as the squares it stands for; a grown tile keeps
+its patches by the coarsest stride that keeps them, so a far tile walks only those it draws. The lawn shrinks into the
+ground over the last fifth of the reach with the other plants. In South Karana, on the AMD card (RADV) it was tuned
+on, the lawn costs about 0.45 ms a frame at the default reach, and less than the old grass did at 1,200 units.
 
 **Where.** On level ground (45 degrees by default) of a drawn, opaque or cut-out surface: not the invisible collision
 surfaces, nor the translucent water. Not in water, lava or a zone line, nor on the water's surface (the region just
@@ -1206,16 +1243,30 @@ zone loads (`Zone::draw_objects`).
 - **Made for a mesh:** a file whose `asset.extras.hailstone_source` holds the hash of the game mesh it was made for
   (`object_mesh_hash`, 16 hex digits) is used only on that mesh, so a game update that changes the object turns it
   off; one without (made by hand) is used on any object of its name in that zone.
+- **Instanced:** the zone renderer keeps each replacement mesh once, in its own space, and draws it at every placement
+  with a per-instance transform (`GpuInstance`: the transform's rows, the normal matrix's, the sway's scale and a
+  tint; the buffer's first entry is the identity, which the zone's own geometry uses, so one set of pipelines draws
+  both). Each placement of each level is a chunk of its own, and neighbouring placements in view go in one call.
+  Qeynos Hills with the generated trees: 52,000 vertices and 146,000 indices on the GPU, from 3.7 million and
+  8.3 million (266 MB of vertices) when every placement was a copy. A neighbour zone's placements are moved with it
+  and kept whole or left out by where they stand, not cut at the zone line.
 - **Light:** a placement's baked light is one colour per vertex of the game's mesh; the replacement takes their
-  average, multiplied by its own vertex colours (a generated tree's shade inside its crown).
+  average as its instance's tint, which multiplies its own vertex colours (a generated tree's shade inside its crown).
 - **Plants:** a replacement sways in the wind as the game's object would (`is_plant`): its cut-out parts flutter.
 - **Levels of detail:** a node's extras `{"hailstone_lod": [near, far]}` draw its meshes only from `near` to `far` world
-  units from the camera (`MeshPart::lod_near`, `lod_far`). The zone renderer keeps each band's draws apart and cuts
-  them into chunks of whole placements (the cell of the placement's position, not of each triangle), and a chunk is
-  drawn, in every pass (the scene, the depth pre-pass, the sun's cascades, the lights' shadow cubes), when the camera's
-  distance to its box's centre is in the band: a tree changes level at once, and each one shows one level. The shadow
-  passes take the camera's position of the frame before. A banded draw is not merged into the untextured shadow
-  casters, so its shadow changes level with it.
+  units from the camera (`MeshPart::lod_near`, `lod_far`). The zone renderer keeps each band's draws apart, a chunk
+  for each placement, and chooses by the camera's distance to where the placement stands (`render/lod_bands.h`), so
+  all of a tree changes level together. A model's levels are its bands in order of their near ends.
+  - The scene and the depth pre-pass fade one level into the next across 20 % of the distance where they meet,
+    centred on it: both are drawn there, and each of a pixel's samples shows exactly one of them
+    (`coverage.glsl lod_fade_samples`, a sample mask by the placement's distance from `zone.vert` and a per-pixel
+    noise), more of the next level the further the tree, so it dissolves instead of jumping. With 8x MSAA that is
+    nine steps a pixel; without MSAA, a dither.
+  - A shadow needs less detail than the tree it falls from: the sun's two nearest cascades draw at least the second
+    level (the camera's where coarser), the two further ones the last, and a light's shadow cube, drawn once and
+    kept, always the second whatever the camera's distance. Shadows do not fade; they take the camera's position of
+    the frame before. A banded draw is not merged into the untextured shadow casters.
+  - `display.tree_detail` (Options, Tree Detail Distance, 50 to 200 %) scales every band's distances.
 
 ### Generated trees
 
@@ -1242,13 +1293,21 @@ trees are a trunk of a few solid prisms under crossed cut-out cards. Each new tr
   its height (at least 600 units) three crossed cards and a level one, with a picture of the near tree from the side
   and from above (rendered by the generator: a small rasteriser, twice the size and averaged down). The near and
   middle levels are built together, so they have one shape.
-- **Budget:** 4,000 to 11,000 triangles a tree at the near level, 8 at the far. In the zone viewer at a Qeynos Hills
-  spot the trees and ground came to about 27,000 zone triangles a frame with the levels (239,000 without, 3,400 with
-  the game's trees), and 9,000 looking over the zone from above (195,000 without).
+- **Cards cut to their leaves:** each leaf card is cut to its texture's outline (`card_outline`: the convex hull of
+  the texels that are not transparent, cut down to six corners by the cheapest cuts, six texels out for the smaller
+  mips), each quad of a strip clipped to it in texture space. A spray fills only part of its square: a pine's card
+  keeps about 42 % of its area, a broadleaf cluster's 74 %. It costs triangles (a quad is a fan of up to four) and
+  saves the pixels the alpha test would throw away.
+- **Budget:** 5,000 to 12,000 triangles a tree at the near level, 1,700 to 4,300 at the middle, 8 at the far. At the
+  Qeynos Hills test spot the zone drew 56,000 triangles a frame (3,400 with the game's trees; the trees in a fade
+  draw two levels), 35,000 looking over the zone from above, and 9,300 into the shadow map (7,300 with the game's
+  trees). Cutting the cards doubled the leaf triangles and took about 5 % off the frame at 2560 x 1440 with 8x MSAA
+  in a view full of trees (3.29 ms from 3.47; zone viewer, offscreen). Each kind of tree is stored once (instanced),
+  so the triangles cost no memory per tree.
 
 The rules are lines of the studio's zone files (`tree <object> = <style> [<bark material>]`); only Qeynos Hills has
 them so far. A tree comes out the same on every build (its seed is its zone and name). Seen in the zone viewer, not
-in a live session. Open: leaves thin out in the smaller mips of a cut-out; a level changes with no blend.
+in a live session. Open: leaves thin out in the smaller mips of a cut-out.
 
 ## The isometric camera's cut
 
@@ -1313,6 +1372,7 @@ viewer (`--zone`, `--model`) takes `--msaa`, `--tonemap`, `--exposure`, `--rende
 | `display.distance_blur` | 0, 1 | 1 | the far distance's slight blur; modern only |
 | `display.neighbour_zones` | 0, 1 | 1 | the zone past an outdoor zone line drawn in the distance (Neighbour zones); modern only; `/neighbourzones [on \| off]` |
 | `display.horizon_hills` | 0, 1 | 1 | distant hills round an outdoor zone where nothing else is drawn (Horizon hills); modern only; viewer `--no-horizon` |
+| `display.tree_detail` | 50 to 200 | 100 | how far a texture pack's replacement models (generated trees) keep their nearer levels of detail, in percent of their own distances (Tree Detail Distance); viewer `--tree-detail` |
 | `display.target_ring_cues` | 0, 1 | 1 | the target ring's sweep on a new target and pulse while attacking (Target Ring Cues; The target ring) |
 | `display.find_trail_style` | 0, 1 | 0 | Find paths: 0 the gold ground line, 1 rainbow strands; Options > Display (gamepad: Interface), saved per character and changed immediately; [docs/navigation.md](Navigation#the-trail) "The trail" |
 | `display.target_ring_xray` | 0, 1 | 0 | the target ring's hidden part showing faintly through what stands in front (Target Ring Through Models) |
