@@ -12,6 +12,7 @@
 - [Browser](Browser)
 - [Navigation](Navigation)
 - [Isometric Camera](Isometric-Camera)
+- [Item Comparison](Item-Comparison)
 
 **Scripting and UI**
 
