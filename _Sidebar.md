@@ -13,6 +13,7 @@
 - [Navigation](Navigation)
 - [Isometric Camera](Isometric-Camera)
 - [Item Comparison](Item-Comparison)
+- [Zones](Zones)
 
 **Scripting and UI**
 

@@ -19,6 +19,7 @@ These pages are built from the repository's `docs/` folder by `tools/sync_wiki.p
 - [Navigation](Navigation)
 - [Isometric camera](Isometric-Camera)
 - [Item comparison](Item-Comparison)
+- [Zones by expansion](Zones)
 
 ## Scripting and UI
 
