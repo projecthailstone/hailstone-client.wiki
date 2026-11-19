@@ -46,7 +46,7 @@ While zoning (`LoginInfo::zoning = true`), world skips the guild list and charac
 
 | Packet | Dir | Opcode | Layout as implemented |
 |---|---|---|---|
-| SendLoginInfo | C→W | 0x7a09 | 464 B. +0 `char[64]` "account\0key\0"; +64 `char[124]` custom-files key (NUL-terminated, empty normally); +188 u8 zoning; +192 u8 0xcc; rest 0 |
+| SendLoginInfo | C→W | 0x7a09 | 464 B. +0 `char[64]` "account\0key\0"; +64 `char[124]` custom-files key (NUL-terminated, so at most 123 characters; empty normally); +188 u8 zoning; +192 u8 0xcc; rest 0 |
 | LogServer | W→C | 0x7ceb | 560 B. +4 u8 pvp, +8 u8 enable_FV, +36 `char[32]` world short name |
 | ApproveWorld | W→C | 0x7499 | 544-byte constant; not decoded |
 | EnterWorld | W→C | 0x578f | cstr name |
@@ -170,6 +170,8 @@ Hover completion (EQEmu source sequence, covered by the loopback tests in `tests
 | ItemLinkClick | C→Z | 0x4cef | 52 B (ItemViewRequest_Struct): u32 item id, 6×u32 augments, u32 link hash, u32 flags (4 \| shift 2 \| ctrl 8 \| alt 0x10), u32 is evolving, u32 evolve group, u32 evolve level, u32 ornament icon |
 | AugmentItem | C→Z | 0x661b | 40 B: u64 host serial (instance id, parcel id; ignored by the server), InventorySlot host, u32 socket 0..5, InventorySlot distiller (-1, -1, 0xffff and 2 unwritten bytes when none), u32 action (0 insert, 1 remove, 2 swap, 3 destroy). The cursor augment is never named. No reply packet: the server answers with OP_ItemPacket 0x67 (the host rebuilt, same serial), OP_MoveItem / OP_DeleteItem, OP_ItemPacket 0x6a (an augment back on the cursor) or red chat |
 | AugmentInfo | both | 0x0afb | 76 B: u32 item id, u32 window, `char[64]` name, u32 (EQEmu unknown072). Request: the augment's SolventItemID and the display's index, the rest 0; reply: the solvent's name (shown as eqstr 5881; 13325 when the last field is 55, never from EQEmu) |
+| EvolveItem | C→Z | 0x7cfb | Final Result: 24 B, six u32 values: action **4**, source template id, final template id hint, current evolution level, unaugmented item-link hash, !Shift (1 normally, 0 with Shift). The item display's hyperlink action 1 maps to this wire action 4. The server answers with an ordinary ItemPacketViewLink / ItemLinkResponse, never a local grant |
+| EvolveItem | Z→C | 0x7cfb | Progress: 24 B, u32 action **0**, u32 unused, u64 persistent instance id, u32 percentage, u32 activated. The id is `instance_id \| (u64(parcel_item_id) << 32)` from item serialization. Updates only the matching received evolving instance; the level and template change only through subsequent inventory item packets. Transfer actions 1–3: see "Evolving items" below |
 
 **Serialized item** (`SerializeItem`, all `#pragma pack(1)`; every field read one by one in `read_item`, and `write_item` reproduces the server's bytes exactly, which the live fixture test checks):
 
@@ -208,7 +210,7 @@ None of these has a RoF2 translator except OP_ShopPlayerBuy/Sell (field copies) 
 | TradeRequest | both | 0x77b5 | 8 B: u32 the other side, u32 the sender. C→Z on a left click on a spawn while holding an item (within AvatarHeight + 20, 12294; banker-type classes 40/63/64/66/74 refuse, 8505). Z→C (a player asks): the client opens its trade window at once and answers the Ack |
 | TradeRequestAck | both | 0x14bf | 8 B: {the other side, the sender}. For an NPC the server answers it itself ({me, NPC}); then the cursor item goes into the trade (OP_MoveItem cursor → {3, slot}, count 0; a stack merges first) and the give window (4 slots) opens; players get the trade window (8 slots) |
 | TradeAcceptClick | both | 0x69e2 | 8 B: u32 partner, u8 ready (1), 3 unset bytes. The server forwards it to a player partner (byte +4 = their ready flag); for an NPC it finishes the trade |
-| TradeCoins | Z→C | 0x4206 | 12 B: u32 the receiver's own id, u8 coin type (0 cp .. 3 pp), 3 B, u32 amount added (a delta) |
+| TradeCoins | Z→C | 0x4206 | 12 B: u32 the receiver's own id, u8 coin type (0 cp .. 3 pp), 3 B, u32 amount added (a delta; Hailstone holds the total at 0xffffffff rather than wrapping) |
 | MoveCoin | C→Z | 0x0bcf | 20 B: i32 from, i32 to (0 cursor, 1 inventory, 2 bank, 3 trade, 4 shared bank), i32 type from, type to, i32 amount. Coin goes into a trade in two moves, inventory → cursor and cursor → trade |
 | CancelTrade | both | 0x354c | 8 B: C→Z {partner, me}; Z→C {the receiver's own id (player partner) or the NPC id, action}. On receipt the client prints 1448/1450 and sends its own cancel back while a partner is set. Refunds come as item packets and OP_MoneyUpdate, then OP_FinishWindow/2 (empty) |
 | FinishTrade | Z→C | 0x3993 | empty: the trade window closes; received items follow as type 0x67 (or 0x6a onto the cursor) |
@@ -227,6 +229,27 @@ Observed sequences (EQEmu server, `playprobe --shop/--hail/--handin/--trade-with
 - Hand-in: OP_TradeRequest → OP_TradeRequestAck {me, Tabure}; OP_MoveItem cursor → trade 0; OP_TradeAcceptClick → OP_FinishTrade, item packet 0x6a "Dirty Training Tunic (Legendary)" onto the cursor, his speech and five faction messages.
 - Player trade: the partner gets OP_TradeRequest, acknowledges, receives the offer as item packet 0x65 (slot 0) and the coin as OP_TradeCoins (+2 silver); both OP_TradeAcceptClick, then OP_MoneyUpdate, the item as 0x67 (stacked into an existing stack), OP_FinishTrade. A client that disconnects with an open give window gets its item back (server refund).
 - On every camp the server sends OP_CancelTrade {own id, action 7}; with no trade open it is ignored.
+
+### Evolving items (`net/evolving_packets.h`, `net/game_connection_evolving.cpp`)
+
+`OP_EvolveItem` is `0x7cfb`. Layouts were checked against EQEmu's RoF2 serializer and the native handlers
+`0x6af8e0` (details), `0x6b0230` (selection/confirmation) and `0x6b00b0` (confirmed transfer). Action 0 (progress)
+and action 4 (Final Result) are the EvolveItem rows of the item table above.
+
+| Action | Direction | Payload |
+|---|---|---|
+| 1 open | Z→C | 24 B, action 0's envelope; opens the transfer window and clears its selection; no client open request |
+| 2 details request | C→Z | 24 B: `u32 action, u32 zero, u64 source ID, u64 destination ID` |
+| 2 details reply | Z→C | 30 B header: `u32 action, u64 source ID, u64 destination ID, u32 compatibility percent, u32 max level, u8 source present, u8 destination present`, followed by each present serialized item |
+| 3 transfer | C→Z | 24 B, same layout as the details request, sent only after explicit confirmation |
+
+An evolving item's ID combines the serialized header's `parcel_item_id` high word and `instance_id` low word;
+the serial text is a different identity. The details reply uses original IDs in its header, but its serialized
+items are projected resulting forms. Hailstone matches the selected original pair and rejects invalid presence
+flags, truncated items and trailing data. Confirmation rechecks live originals and the approval revision.
+The protocol has no request nonce: two replies for the same pair cannot be distinguished (see [`docs/unknowns.md`](Known-Gaps)).
+The server rechecks on action 3 and supplies results through ordinary inventory updates and messages, with no
+dedicated success reply. No preview is applied optimistically to inventory.
 
 ### Bank, coin moves and stack splits (`GameConnection` in `net/game_connection_bank.cpp` and `net/game_connection_items.cpp`, rules in `game/bank.{h,cpp}`)
 
@@ -360,7 +383,7 @@ The client decides locally whether a skill may be used and sends one request; th
 | TradeSkillCombine | C→Z | 0x579a | 24 B: container slot (12 B InventorySlot; a world container is type 4, slot -1 = SLOT_TRADESKILL_EXPERIMENT_COMBINE), guild-tribute slot (all -1) |
 | RecipesFavorite / RecipesSearch | C→Z | 0x71b1 / 0x6290 | 2008 B {u32 container type, u32 bag item id (0 world), 500 × u32 recipe ids} / 80 B {type, id, u32 min trivial, u32 max trivial, `char[56]` partial name, u32 0x300, u32}; one RecipeReply each |
 | RecipeReply | Z→C | 0x1db6 | 84 B: type, id, u32 component count, u32 recipe id, u32 trivial, `char[64]` name |
-| RecipeDetails | both | 0x6e02 | C→Z {u32 recipe id}; Z→C big-endian recipe id, (10 − n) × 0xffffffff, n × {BE item id, BE icon, name} |
+| RecipeDetails | both | 0x6e02 | C→Z {u32 recipe id}; Z→C big-endian recipe id, then ten entries, each a BE 0xffffffff (unused) or {BE item id, BE icon, name}; EQEmu puts the unused ones first. The client (CTradeSkillWnd_HandleRecipeDetails 0x77dfd0) reads nothing after the ten: EQEmu since #5100 (2026-06) appends the recipe's trivial as a BE u32, which is skipped (the trivial came in OP_RecipeReply) |
 | RecipeAutoCombine | both | 0x40d7 | 40 B: type, id, container slot (12 B, echoed), 12 B slot, u32 recipe id, u32 reply (0 made, 0xfffffff5 failed; the server says why) |
 
 Door behaviour (all in `game/doors.cpp`): the state machine is 0 closed, 1 open, 2 opening, 3 closing, 4 a sprung trap; a spawned door starts in its default state (an "open" spawn state animates open). Every door moves each frame by elapsed ms × 0.02 ticks (nothing moves on a frame later than 15 ticks): hinged types 0–8 turn their heading 8 per tick through a quarter turn (types 5–7 the other way); trap doors and drawbridges (0x1e, 0x23, 0x24, 0x28, 0x82) turn the door angle; types 10–0x1b slide sideways 8/10/14/22 units at 0.35; lifts and portcullises (0x3b–0x54, 0x78, 0x8c–0x92) rise by their distance (the door param for 0x3b, 0x4b–0x54) at 0.45 per tick and come down at 0.25 or 0.45; spinners (100–102 → 0x9c, 105–107 → 0x9d, 0x73/0x74) accelerate to `TopSpeed`. A door that is not in its default state returns by itself after a repop time (10 s for types 0 and 5, 20 s for most). EQEmu's own close timer resets the server's door state silently, so the client's return is what closes ordinary doors. The click range: the 3D distance from the player to the door must not exceed the player's height + 20 + the door actor's bounding radius, else eqstr 1462 "You can't reach that, get closer." (EQEmu checks 100 units, `Range:MaxDistanceToClickDoors`). Teleport doors (types 57/58 with a destination) are moved by the server: OP_RequestClientZoneChange, which `GameConnection` already answers. The actor is placed at (Y, X, Z), turned by Heading (counterclockwise like spawns) and tilted by DoorAngle about its Y axis, scaled by size %.
@@ -419,6 +442,10 @@ The element text is the server's description, else the type's template (with / w
 
 **Reward selection** (`net/reward_packets`, `game/reward_selection`). These are stock RoF2 managers, independent of a server's reward providers. Pending rewards use `0x6411` (`AchievementReward`); task previews use `0x6471` (`RewardSelection`) and cannot claim.
 
+Offered-task Preview Reward uses the same action-4 request as active tasks: the selected task id, gated by the
+offer's received preview byte. This was confirmed in `CTaskSelectWnd::WndNotification` (@0x76b660) and the
+preview manager sender (@0x463a90). It neither accepts nor declines the offer.
+
 | Action | Direction | Layout after u32 action |
 |---|---|---|
 | 0 | Z→C | u8 has reward, then one reward set when true; pending upserts by pending id, preview replaces |
@@ -444,8 +471,8 @@ The UI captures process-unique revision and tab tokens before asking to claim or
 | Packet | Direction | Opcode | Layout |
 |---|---|---|---|
 | Definitions | Z→C | 0xdab0 | u32 inflated length, exact zlib stream; inflated catalog below |
-| Primary update | Z→C | 0x618f | u32 serial, u8 dense, u32 count; per row, u32 definition index only when sparse, then state |
-| Progress | Z→C | 0x2b42 | u32 count, then 20-byte records: achievement id, component id, requirement id, requirement type, current count |
+| Primary update | Z→C | 0x618f | u32 (unread by RoF2), u8 dense, u32 count; per row, u32 definition index only when sparse, then state |
+| Progress | Z→C | 0x2b42 | u32 count, then 20-byte records: achievement id, component id, requirement id, requirement type (any value; part of the record's key), current count |
 | Comparison snapshot | Z→C | 0x059d | one state for every received definition, no leading count or target identity; never initializes own state |
 | Refresh | C→Z | 0x47cb | native one-byte 0x30 (servers may also accept an empty request) |
 | Open window | Z→C | 0x171e | empty; opens the window without querying again |
@@ -458,7 +485,7 @@ The inflated catalog starts with a category count and categories: id, parent id 
 
 A state is i16 status (Completed 0, Open 1, Locked 2, Hidden 3), then 16-bit LSB-first satisfaction words for component types **1, 2, 0**, with each bucket rounded up separately. Only Completed carries a completion timestamp. Link inspection additionally carries one DWORD count per component in that same bucket order. Type 3 is descriptive and has no runtime bits or counts. Link metadata uses player name, achievement id, status, signed decimal 16-bit words, optional completed timestamp and counts, each followed by `^`. A chat envelope is `0x12 + '3' + metadata + apostrophe + visible name + 0x12`; the current received catalog supplies the displayed name, and plain text/notification data are escaped once. Sharing writes the full tag into chat composition and does not send a chat message automatically.
 
-Initialization is definitions, complete dense primary, then progress, including an empty progress packet. Counts remain unknown until that last step; only then can omitted records mean zero. Progress replaces the value at the full achievement/component/requirement/type key. Distinct requirement counts are summed using a wider display integer; counts and satisfaction bits never infer status. A sparse state update preserves known counters. Serial comparison handles wrap; replayed/older primary serials are rejected. Hidden or class-ineligible definitions keep their wire indices even though the UI does not list them.
+Initialization is definitions, complete dense primary, then progress, including an empty progress packet. Counts remain unknown until that last step; only then can omitted records mean zero. Progress replaces the value at the full achievement/component/requirement/type key. Distinct requirement counts are summed per achievement and component using a wider display integer, and the sum is shown on that component in every bucket 0..2 that holds it: RoF2's handler (0x403020) finds the component by id there, and its sum (0x7c53b0) ignores the requirement id and type, so the type is not a bucket. A record for an achievement not in the catalog, or for a component in none of buckets 0..2, is skipped and the packet's other records still apply, as RoF2's handler stores it and updates nothing on screen. Counts and satisfaction bits never infer status. A sparse state update preserves known counters. The primary update's leading u32 is skipped unread by RoF2 (0x403b90), so every well-formed update applies, whatever its value. Hidden or class-ineligible definitions keep their wire indices even though the UI does not list them.
 
 Catalog replacement retires selection, linked detail and comparison ownership. All data retires on character/zone/connection changes. A comparison reserves its current catalog and exact nearby PC spawn incarnation (within 20) before outgoing callbacks; only one identity-less reply may be outstanding. Cancellation or the host's 10-second timeout retains a tombstone until that reply drains or the session retires. A late reply cannot attach to a newer comparison. Link inspection checks the named local player's incarnation, catalog and current detail reservation; changing the selected target does not change link ownership. A nonlocal link can display its received snapshot without a network request. These views never overwrite the character's primary state. Refresh, comparison, link inspection and reward actions are explicit; getters and frame drawing send nothing.
 
@@ -481,6 +508,7 @@ Chat out (OP_ChannelMessage 0x2b2d) is echoed locally with the client's own temp
 | Packet | Dir | Opcode | Layout |
 |---|---|---|---|
 | WhoAllRequest | C→Z | 0x674b | 156 B: `char[64]` name, 64 B, u32 race, class, level low, level high, GM (1 / 0), guild (or -2 friends, -3 LFG, -4 traders, -5 buyers), type (0 zone, 2 corpse, 3 all, 4 ripoff); 0xffffffff = no filter |
+| FriendsWho | C→Z | 0x3956 | ASCII `0` (zone) or `1` (all), then each saved friend name prefixed by a comma, then NUL; no trailing comma or count. The server answers with WhoAllResponse |
 | WhoAllResponse | Z→C | 0x578c | 64 B header (u32 id, u32 title eqstr, `char[27]` rule, u8, u32, u32 footer eqstr @+0x28, u32 footer count @+0x2c, 3×u32, u32 entries @+0x3c), then per player u32 format, u32 flags, u32 PID eqstr, name, u32 rank eqstr, guild, u32, u32 extra eqstr, u32 zone eqstr, u32 zone, [flags 0x200: zone name], u32 class, level, race, account, u32 |
 | RandomReq | C→Z | 0x7b10 | 8 B: u32 low, u32 high (the first word and the rest of the line, `atoi`; 0..0 is 0..100 on EQEmu) |
 | RandomReply | Z→C | 0x106b | 76 B: u32 low, high, result, `char[64]` name; shown as 1086 and 1087 unless the roller is ignored |
@@ -494,6 +522,8 @@ Chat out (OP_ChannelMessage 0x2b2d) is echoed locally with the client's own temp
 | LFPGetMatchesResponse | Z→C | 0x22c6 | u32 (skipped), then {comments, i16 from, i16 to, u32 classes, i16 count, count × {name, i16 class, level, zone, guild}} |
 | Consent / ConsentDeny | C→Z | 0x1fd1 / 0x7a45 | the name, NUL-terminated |
 | SpawnAppearance 21 / 24 | C→Z | 0x0971 | anonymous flags (1 anonymous, 2 roleplaying) / AFK; other spawns' 18 linkdead, 20 GM, 22 guild id, 23 guild rank, 52 guild show, 53 offline mode update `game::Spawn` (the guild lines: Guilds below) |
+
+`/who friends` (also the localised `friend` word and `/who all friends`) sends the saved list through FriendsWho instead of WhoAllRequest. The scope, separators and final NUL follow Who_BuildAndSendRequest (`0x524a8a`, send at `0x524c1a`); after the send it shows eqstr 12307 and a line of dashes (`0x524c61`–`0x524c92`, colour 0x119), and an empty list shows eqstr 12308 instead (`0x524c94`). Without a chat server the original skips the branch and shows nothing (`0x524a75`), and so does Hailstone. The current UCS world's prefix is removed from saved names, in any case (`World.Alice` and `world.Alice` become `Alice`); other worlds stay, as CChatService::GetFriendName (`0x7efa90`, `__strnicmp`) does. Stock EQEmu selects online friends in world and supplies the normal who response, omitting offline friends and hiding anonymous/roleplaying friends' level, class, race and zone. Its world handler treats the leading scope token as an unmatched friend name and searches the whole world for either scope. Hailstone uses the response's format and fields without filling in hidden details from local spawns. Packet and loopback mock-server tests cover the request and display; a live RoF2 comparison remains open.
 
 Tried live against EQEmu with two clients: `/who` (zone) and `/who all bard` (world, truncated by the server with "Your who request was cut short... too many players."), `/random` with the 1086/1087 lines on both clients, `/loc`, `/time`, `/played`, `/emote` (shown to the sender; the other client was outside EQEmu's emote range), `/tell` with the server's echo, `/reply` and `/rtarget`, `/afk`, `/anon`, `/lfg`, the socials (`/smile`, `/smile <name>`, `/cheer` seen by the other client), `/follow`.
 
@@ -534,7 +564,7 @@ The guild bank tried live (OP_GuildBank and OP_GuildBankItemList, in the table f
 |---|---|---|---|
 | RaidInvite | C→Z | 0x55ac | 140 B RaidGeneral: u32 action, `char[64]` player, u32, `char[64]` leader, u32 parameter. Invite: action 3 when not in a raid, 0 into ours, player = invitee, leader = me (5064). Accept (`/raidaccept`): action 1 {inviter, me} (5079). Decline: action 31 {inviter, me, 5081} (5080; EQEmu has no handler). Leader change: 30 {me, new leader}. Leaving (`/raiddisband`): 5 {me, me}, the leader's removal of the raid target 5 {me, member}. The leader's commands: 6 move {leader, member, group 0..11 / 0xffffffff}, 7 remove group leader {leader, member} (EQEmu: NYI), 8 / 9 lock / unlock {leader, leader}, 0x20 loot type {me, me, 1..4}, 0x21 / 0x22 add / remove looter {leader, member}; 35 the MOTD (1164 B); 0x24 a member's note (204 B: {me, member} and `char[64]` note at +0x8c). The u32 at +0x44 is the raid id (from RaidUpdate 8) |
 | RaidUpdate | Z→C | 0x3973 | by action: 0 add (148 B: + u8 class @140, level, group leader, 5 B; parameter = group 0..11 or 0xffffffff), 1 remove, 5 disband (5062), 8 create, 10 the zone-in reset (136 B), 17/18 lock/unlock, 20 invitation (5065, 5067), 14 the raid leader's leadership ranks and 30 leader (392 B: the 64 dwords from +136 are Leadership_SetRaidAbilityRanks' block, raid ability n at dword n; 30 also 5069 / 5070), 32 loot type (+136), 33 / 34 looter added / removed (+72), 35 MOTD (1164 B; 6349), 36 a member's note (204 B: the member at +72, the note at +140; EQEmu sends the notes after the roster) |
-| RaidDelegateAbility | both | 0x2b33 | 92 B DelegateAbility_Struct. C→Z: ability 3 main assist / 4 marker / 5, the member's name at +28. Z→C: ability, member number (EQEmu: markers 0), action (1 removes), spawn id @20, name @28; the raid's three of each by number, lines 0x2242..0x224a |
+| RaidDelegateAbility | both | 0x2b33 | 92 B DelegateAbility_Struct. C→Z: ability 3 main assist / 4 marker, the member's name at +28 (EQEmu toggles the role). Z→C: ability, member number (EQEmu: assists 1..3, markers 0), action (1 removes), spawn id @20, name @28; the client keeps the raid's three of each by name (the number only places an assist), lines 0x2242..0x224a |
 
 Tried live: `/raidinvite <second player>` → the second player is told "invites you to join a raid" and accepts (`--auto-accept`), "joined the raid", `/rsay` reaches the other member ("<name> tells the raid,  'raid hello'": template 5112 with an empty language part), `/raiddisband` moves the leadership to the other player and removes the first (and the group EQEmu made).
 
@@ -588,7 +618,7 @@ Tried live against EQEmu with two clients (playprobe `--duel`, `--duel-wait`, `-
 | AltCurrencyPurchase / SellSelection / Sell | C→Z | 0x3788 / 0x532a / 0x40b6 | 12 B {npc, item id, 1} / 80 B {npc, 8 B typeless slot, 17 × u32} (the answer is EQEmu's 88-byte reply, the name at +10, the cost at +76) / 20 B {npc, slot, charges, cost} |
 | LeadershipExpToggle / PurchaseLeadershipAA | C→Z | 0x74bd / 0x6c55 | 1 B on / off; u32 ability index (0..15 group, 16..31 raid) |
 | UpdateLeadershipAA / LeadershipExpUpdate | Z→C | 0x0026 / 0x2797 | 12 B {ability, new rank, points left} / 28 B {f64 group exp, u32 group points, u32, f64 raid exp, u32 raid points} |
-| BlockedBuffs / RemoveBlockedBuffs | both | 0x3033 / 0x0de7 | 128 B: 30 × i32 spell (-1 none), u32 count, u8 pet, u8 initialise (1 replaces the list), u16 flags; the server answers with its list (flags 0x54) or the spells removed; it keeps the lists per zone session, so the client sends them at every zone-in |
+| BlockedBuffs / RemoveBlockedBuffs | both | 0x3033 / 0x0de7 | 128 B: 30 × i32 spell (-1 none), u32 count, u8 pet, u8 initialise (1 replaces the list), u16 flags; the server answers with its list (flags 0x54) or the spells removed; it keeps the lists per zone session, so the client sends them at every zone-in (CEverQuest::ProcessLocalPCIni @0x51e770, from the character ini; stock EQEmu stores no player lists). A spell a non-initialise answer adds is announced (eqstr 4566 / 4560) and its effects, and those of its SpellGroup, come off the player or the pet (Handle_OP_BlockedBuffs @0x4bed90) |
 | AggroMeterTargetInfo / AggroMeterUpdate / AggroMeterLockTarget | Z→C / Z→C / C→Z | 0x16bc / 0x1781 / 0x1643 | 8 B {lock id, target id} / {u8 secondary changed, [u32 secondary id], u8 count, × {u8 type: 0 us, 1 secondary, 2..6 group, 7..26 extended targets; u16 percent}} / u32 spawn (0 unlocks) |
 | SendFindableNPCs | Z→C | 0x4613 | 112 B {u32 0 add / 1 remove, spawn id, `char[64]` name, `char[32]` surname, race, u8 class, 3 bytes unread}: one per NPC the server's `findable` flag marks, at the zone-in and as one spawns or goes (Handle_OP_SendFindableNPCs @0x4b8b50 fed the find window; Hailstone's Find window lists them as points of interest, [docs/navigation.md](Navigation#find) "Find") |
 | FindPersonRequest / FindPersonReply | C→Z / Z→C | 0x5cea / 0x7e58 | 40 B {u32, spawn id, u32, u32, our f32 y, x, z, 3 × u32} / 12-byte points {y, x, z}: the destination, then the path (its last point repeated); empty for none |
@@ -626,10 +656,10 @@ Tried live against EQEmu with two clients (playprobe `--duel`, `--duel-wait`, `-
 | SharedTaskMemberList / MemberChange | Z→C | 0x1e7d / 0x0119 | {u32, u32, count, × {name, u32 mission, u8 leader}} / {u32, u32, u8 added, name} |
 | AdventureInfoRequest / AdventureInfo / AdventureDetails | C→Z / Z→C / Z→C | 0x3cb0 / 0x4c54 / 0x5648 | u32 the recruiter (class 60) / its text or the server's refusal / the adventure offered (NUL-terminated strings) |
 | AdventureRequest / LDoNButton | C→Z | 0x2c6c / 0x5327 | 12 B {risk 1 normal / 2 high, recruiter, objective 0 any .. 4 rescue} / 1 B accept the offer |
-| AdventureData / AdventureUpdate / AdventureFinish | Z→C | 0x7171 / 0x1b01 / 0x400f | 2084 B {u32 (0 with no adventure: all zero), `char[2048]` text, seconds to enter, seconds left, risk, f32 x, y, z, show compass, u32} / 8 B {current, total} / 8 B {won, points} |
+| AdventureData / AdventureUpdate / AdventureFinish | Z→C | 0x7171 / 0x1b01 / 0x400f | 2084 B {u32 (0 with no adventure: all zero), `char[2048]` text, seconds to enter, seconds left, risk (EQEmu: 0 normal / 1 high; RoF2 reads it as the request's 1 / 2, `0x618790`), f32 x, y, z, show compass, u32} / 8 B {current, total} / 8 B {won, points} |
 | AdventurePointsUpdate | Z→C | 0x65c3 | 140 B {available; each theme's points at +56, +76, +96, +116, +136} |
-| AdventureStatsRequest / Reply | C→Z / Z→C | 0x5a62 / 0x2370 | no body / 96 B: successes, failures, rank, percentage rank × {total, five themes} |
-| AdventureLeaderboardRequest / Reply | C→Z / Z→C | 0x7093 / 0x7f79 | 12 B {order 0 wins / 1 percentage, theme 0..5, risk (unread)} / 7220 B {u32, u32, our successes, failures, rank, 100 × {`char[64]`, successes, failures}} |
+| AdventureStatsRequest / Reply | C→Z / Z→C | 0x5a62 / 0x2370 | 1 B zero (native sender reserves one byte; EQEmu ignores it) / 96 B: successes, failures, rank, percentage rank × {total, five themes} |
+| AdventureLeaderboardRequest / Reply | C→Z / Z→C | 0x7093 / 0x7f79 | 12 B {order 0 wins / 1 percentage, theme 0..5, risk 0 all / 1 normal / 2 high (EQEmu ignores risk)} / 7220 B {order, reserved, our successes, failures, rank, 100 × {`char[64]`, successes, failures}}; EQEmu zeroes both leading words |
 | DzExpeditionInfo / DzSetLeaderName / DzExpeditionEndsWarning | Z→C | 0x9119 / 0x3de9 / 0x5189 | every DZ packet starts {u32 client id, u32}: 208 B {assigned, max players, `char[128]` name, `char[64]` leader} / 72 B `char[64]` leader / 12 B minutes left (EQEmu sends its own chat line too) |
 | DzMemberList / DzMemberListStatus / DzMemberListName | Z→C | 0x5ae4 / 0x12f5 / 0x32f0 | {count, count × {name, u8 status: 1 online, 2 offline, 3 in the zone, 4 link dead}} (Status: one member whose status changed; more than 1000 members are refused, a client limit) / 76 B {u32 add, `char[64]` name} |
 | DzExpeditionLockoutTimers | Z→C | 0x205f | {count, count × {expedition, u32 seconds, i32 type (-1 replay), event}} (the answer to DzListTimers too) |
@@ -641,6 +671,62 @@ Tried live against EQEmu with two clients (playprobe `--duel`, `--duel-wait`, `-
 | NewTitlesAvailable | Z→C | 0x0d32 | empty: a line when the window's notice box is on |
 
 Duel state (`game::DuelState`) is the player we challenged or accepted, the challenger, and an on flag. The profile's bandolier sets and potion belt are decoded (`PlayerProfile::bandoliers`, `potion_belt`).
+
+Adventure request fields are verified against RoF2 senders `0x420030`, `0x4209f0`, `0x41fed0` and `0x41ff80`.
+The stats sender `0x619570` and leaderboard sender `0x6173e0` both gate requests for ten seconds (EQEmu separately
+limits them to eight and four seconds). The leaderboard category index interleaves order within theme:
+`order = category % 2`, `theme = category / 2`; risk is the second selector's raw index.
+The player profile's counted LDoN block has six u32 entries: a reserved entry then the five theme balances,
+followed by the available total (`rof2.cpp ENCODE(OP_PlayerProfile)`). Subsequent point updates replace these balances.
+
+The leaderboard reply has no reliable category identifier on stock EQEmu, so Hailstone serializes requests and
+holds the latest selection until the preceding reply and ten-second guard allow it. A missing reply is released
+after thirty seconds, a Hailstone recovery choice. See [`docs/unknowns.md`](Known-Gaps) for the residual late-reply ambiguity.
+
+### Spirit Shrouds and Monster Missions (`net/shroud_packets.h`)
+
+| Opcode | Direction | RoF2 | Body |
+| --- | --- | --- | --- |
+| ShroudSelectionWindow | Z→C | 0x2ec3 | u32 shroudkeeper spawn ID, u32 status, u32 reserved, BEL-separated progression, branch, and form records. Nonzero status directs the player to the Shroud Bank. |
+| ShroudRequestStats / ShroudSelect | C→Z | 0x2b37 / 0x1cd0 | u32 selection ID |
+| ShroudSelectCancel | C→Z | 0x79da | empty |
+| ShroudRespondStats | Z→C | 0x6c04 | u32 selection ID, u32 has-data flag, caret-separated name, description, class, level, stats, AA ranks and items |
+| ShroudRequestAbility / ShroudRequestItem | C→Z | 0x3acc / 0x4b25 | u32 selection ID, u32 detail ID |
+| ShroudRespondAbility / ShroudRespondItem | Z→C | 0x006e / 0x2507 | u32 selection ID, u32 detail ID, followed by the item instance for the item response. Ability definitions are provided by `OP_SendAATable`. |
+| ShroudProgress / ShroudProgress2 | Z→C | 0x541d / 0x3823 | u32 row count followed by BEL-separated progression records |
+| Shroud | Z→C | 0x6562 | u32 spawn ID, u16 profile offset, ZoneEntry spawn body. For the local player the offset begins a fixed 0x4ff8-byte base profile followed by a CharInventory body for the new form's possessions. |
+| ShroudRemove | Z→C | 0x67e8 | empty. The RoF2 handler (dispatch case at 0x4d2645) shows eqstr 5191, "please wait" for the transformation, in a 45 s dialog (id 0x83); Hailstone shows no dialog. Hailstone takes it to mean the next `Shroud` restores the original form, as the EQEmu draft sends it ([docs/unknowns.md](Known-Gaps)). |
+| AltStorage | both | 0x7b71 | u32 action. Open (0) adds u32 entity ID. Withdraw (2) adds a reserved u32 and u64 storage key. Item inspection (5) adds a preview flag and a reserved u32 to the key fields. From the server (CAltStorageWnd_HandleMessage 0x61da10): 1 closes the window, 2 acknowledges a withdrawal (all-ones key: refused), 3 clears the list, 4 removes the row with an i32 key, 6 carries {u32 platinum, gold, silver, copper} handed back from the shroud and prints eqstr 6188 in colour 0xf. |
+| AltStorageList / AltStorageNoItems | Z→C | 0x1115 / 0x0728 | u32 retention seconds, u32 count, {name, u32 icon, u64 key, u32 quantity} per row. NoItems is empty: 0x4136f0 prints eqstr 4558 in colour 0xf. A nonzero `ShroudSelectionWindow` status prints eqstr 4557 in colour 0xd (0x414320). |
+
+| Native Monster Mission opcode | Direction | RoF2 | Body |
+| --- | --- | --- | --- |
+| MonsterMissionCatalog | both | 0x3c54 | Refresh requests carry two zero u32s. Replies carry four u32 fields with task ID at +8, u8 lock existing assignments, u32 count, then {u32 template ID, i32 minimum, i32 maximum, u32 reserved, u8 selectable, name} per role. Nonpositive maximum means unlimited. |
+| MonsterMissionStats | both | 0x3d20 | {u32, u32, u32 template ID, u32} followed by 4096 zero bytes in the request and caret-separated details in the reply. |
+| MonsterMissionAbility | both | 0x34f4 | {u32, u32, u32 template ID, u32 rank ID} |
+| MonsterMissionItem | both | 0x5f08 | The request uses the ability header with an item ID. The reply carries u32 item ID followed by the item instance. |
+| MonsterMissionSelect | C→Z | 0x4eea | {u32, u32, u32 template ID} |
+| MonsterMissionAssignment | Z→C | 0x2e8d | {u32, u32, `char[64]` member name, u32 template ID} |
+| MonsterMissionResult | Z→C | 0x5a67 | {u32, u32, u32 template ID, u32 result}. Zero acknowledges the selection. |
+
+The first u32 after the regular player profile checksum and checksum size carries the profile type. The RoF2
+profile reader at 0x57c650 routes it through 0x7bf270, which stores it at the live profile's
+`+0x340c` (1 Spirit Shroud, 2 Monster Mission). The form snapshot uses the same base-profile destinations,
+as confirmed by REA's trace of 0x4c2ea0. Character selection applies the roster's alternate race and class
+to the model through 0x51c050.
+
+The native Spirit Shroud sends at 0x41375f, 0x413842 and 0x413912 count the application's opcode in their total
+length. The payload sizes above exclude it. CTaskManager's message handler (0x482080) and its Monster Mission handlers at
+0x481e80 and 0x482ae0 establish the native mission catalog. The Quest Journal can reopen an offered catalog while
+that task is active. The client uses the catalog's role names and the roster's assignments to show capacity.
+The server decides all form admission, storage, mission progress and rewards. A successful mission selection
+acknowledges a role assignment. The actual profile and inventory still change only when the server sends them.
+
+The local EQEmu draft supplies the form snapshot and a shared-task catalog through `ShroudSelectionWindow`,
+using the active task ID in place of the shroudkeeper spawn ID.
+Its roster uses each role's class in the template field. Its inbound decoders need to use the native payload
+sizes above for selection, cancellation, stats and details. In that draft, a withdrawal acknowledgement with
+the matching key removes the displayed row. A rejected withdrawal uses the all-ones key.
 
 ### Bazaar and barter (`net/market_packets.h`, `GameConnection` in `net/game_connection_market.cpp`, rules in `game/bazaar.{h,cpp}`)
 
@@ -685,7 +771,7 @@ RoF2 has no OP_TraderBuy: everything goes through OP_Trader (trader mode) and OP
 | Barter 0x10 / 0x14 / 0x16 | Z→C | 0x243a | 0x10 {name}: 6060 "browsing"; 0x14 {name at +8, text at +0x48}: 6070 / 788 (EQEmu sends a chat line instead); 0x16: "Your inventory is full!" |
 | Barter 0x11 / 0x14 / 0x17 | C→Z | 0x243a | 0x11 4 B the hall's welcome; 0x14 8 B {0x14, buyer character} the buyer's greeting; 0x17 4 B the buyers for the search window's combo, once per zone |
 | Barter 0x1a / 0x1b, BuyerItems 0x19 | Z→C | both | 0x1a {zone, character id, spawn id, name[64]} adds a buyer to the combo, 0x1b {character id} removes one, BuyerItems 0x19 {count, records} replaces them (EQEmu never sends it; the records stop where the data does) |
-| BuyerItems 5 | Z→C | 0x1a6a | {5, u32 length, "<count>$<record>$..."}: lines in the BART ini format, stored and saved (EQEmu never sends it) |
+| BuyerItems 5 | Z→C | 0x1a6a | {5, u32 length, "<count>$<record>$..."}: lines in the BART ini format, stored and saved; records stop when the text does, whatever the count (EQEmu never sends it) |
 
 The trader window opens only with the membership feature 0xe and in The Bazaar (zone flag 0x10000000, only zone 151); Begin Trader needs the player standing on a trader stall (the floor switch under the feet, types 0x99 / 0x9b, else 6743); its 200 slots are the items in Trader's Satchels (bag type 51) in the general slots, in slot order; prices come from `[ItemToSell]` of `BZR_<name>_<server>.ini` (key: the item id, or "id:charges" for an item with a click spell), written by Set Price (6751) for every slot holding the same item. Prices show as "12p 3g 4s 5c". Each price button opens the amount dialog: gold, silver and copper 0..100 as on the original; platinum 0..4,294,967, where the original stops at 1,000,000 (a deliberate difference: the price fields are 32-bit copper on the wire and in EQEmu's `trader.item_cost`, so a price is held at 4,294,967,295 copper).
 
@@ -736,7 +822,7 @@ The catalog, funding and state feeds are read as the original's `CUnSerializeBuf
 
 Opcodes the original sends that this client does not (their meaning is unknown or belongs to the publisher's services): 0x2a44, 0x3e15, 0x14c3, 0x6c8b, 0x7679, 0x54e6. Opcodes it accepts that this client ignores: 0x1eba (a funding preview's debug line), 0x3036, and the eight the original also ignores (0x1b5d, 0x1f6e, 0x20d9, 0x3042, 0x4ffc, 0x6e2a, 0x740d, 0x7aa9).
 
-### Personal tribute (`net/tribute_packets.h`, `GameConnection` in `net/game_connection_tribute.cpp`, windows in `app/lua_eq_progress.cpp`)
+### Personal tribute (`net/tribute_packets.h`, `GameConnection` in `net/game_connection_tribute.cpp`, windows in `app/lua_ui_progress.cpp`)
 
 From EQEmu (zone/tribute.cpp and the RoF2 translator). Not tried live.
 
@@ -790,7 +876,7 @@ zone connection orders that open after any earlier donation answer); a local tim
 transaction. The existing decoder fuzz tests and mock tests cover malformed replies, overlap, duplicates, the
 greyed button, making change and reset. No server changes are needed.
 
-### Mercenaries (`game/mercenary.{h,cpp}`, `GameConnection` in `net/game_connection_merc.cpp`, windows in `app/lua_eq_merc.cpp`)
+### Mercenaries (`game/mercenary.{h,cpp}`, `GameConnection` in `net/game_connection_merc.cpp`, windows in `app/lua_ui_merc.cpp`)
 
 The handlers and senders are checked against 25 recorded vector files (`tests/merc_vectors_test.cpp`, 0 mismatches). EQEmu's `patch_RoF2.conf` names only fourteen of the opcodes, the first thirteen and the switch 0x1b37 (in `net/opcodes_rof2.inc`); the others have no EQEmu name and are constants in `game/mercenary.h` (`kOpMerc*`). The test server has `Mercs:AllowMercs` false and no class-71 NPC, so none of the server's answers were seen live; on zone-in the client sends 0x31e4 and 0x4820 {8} (unanswered).
 
@@ -890,11 +976,47 @@ Not built: the ghost's fit to walls and surfaces (ItemPlacement_UpdatePosition),
 
 ### Spawn (ENCODE(OP_ZoneSpawns))
 
+The temporary-pet byte is retained as `game::Spawn::temp_pet` (any nonzero value is true), independently of the
+summoned bit and pet owner. Combat chat uses it together with the owner to recognise the player's temporary pets;
+temporary pets do not take the permanent pet's window focus. Stock EQEmu writes this byte as zero and swarm spawns
+omit petOwnerId, so that wire record alone cannot establish swarm ownership (see the melee-line rules in [docs/mechanics.md](Mechanics)).
+
 cstr name; u32 spawn id; u8 level; f32 melee radius (size − 0.7); u8 type (0 PC, 1 NPC, 2/3 corpse); u32 bitfield (gender:2, pet, afk, anon:2, gm, sneak, lfg, betabuffed, invis:12 at 10, linkdead 22, showhelm 23, unknown 24, trader 25, animation-on-pop 26, targetable 27, targetable-with-hotkey 28, showname 29, idle-off 30, click-through 31); u8 OtherData (bit0 buyer, bit1 offline mode (EQEmu never sets it), bit2 LDoN chest/interactive, bit4 title follows, bit5 suffix follows; destructibles 0xe1); f32 −1; u32 0; [interactive: 3 cstr, u32 appearance, u32 animation, 10×u32 sounds, u8 collidable, u32 type]; u8 property count + count×u32 (EQEmu: 1, body type; 0 for destructibles); u8 HP %; 6×u8 hair colour, beard colour, eye 1, eye 2, hair style, beard; 3×u32 drakkin heritage, tattoo, details; u8 texture type (equip_chest2), u8 0, u8 0, u8 helm; f32 size; u8 face; f32 walk; f32 run; u32 race; u8 holding; u32 deity; u32 guild id, u32 guild rank (NPC: 0xffffffff, 0); u8 class, pvp, stand state, light, fly mode; cstr last name; u32 AA title; u8 guild show; u8 temp pet; u32 pet owner; u8 FindBits; u32 player state, npc tint, primary tint, secondary tint; 2×u32 0xffffffff; equipment: PC or PC-model race (≤12, 128, 130, 330, 522) → 9×u32 tints + 9×{5 u32 texture}, else 3×{5 u32} (slot 0 zero, primary, secondary); position 5 dwords: [0] y:19 at 12; [1] Δx:13 at 0, Δheading:10 at 13; [2] Δy:13 at 0, z:19 at 13; [3] x:19 at 0, animation:10 at 19; [4] heading:12 at 0, Δz:13 at 12; [title cstr]; [suffix cstr]; 2×u32; u8 mercenary; cstr "0000000000000000"; 2×u32 0xffffffff; 29 zero bytes, which the client reads as u8 always-show-aura, u32 physics effect count (+16 B each), 6×u32 spawn status.
 
 ### PlayerProfile (ENCODE(OP_PlayerProfile))
 
 u32 checksum (eq_crc32 of bytes [8, size−1)), u32 size−9, 2×u32; u8 gender, u32 race, u8 class, u8 level ×2; u32 5 + 5 binds {u32 zone, f32 x, y, z, heading}; u32 deity, u32 intoxication; u32 10 + 10×u32; u32 22 + 22×{5 u32} equipment; u32 9 + 9×{5 u32}; u32 9 + 9 tints; u32 9 + 9 tints; u8 hair colour, beard colour, u32, eye 1, eye 2, hair style, beard, face; 3×u32 drakkin; 5 B; f32 height, 3 f32, 2 u32; u32 points, mana, current HP; STR, STA, CHA, DEX, INT, AGI, WIS; 7 u32; counted arrays: AAs (12 B each), skills, innate skills, disciplines, timestamps, recast timers, timestamps 2, spell book, memorised gems, gem refresh; u8; counted buffs (80 B each: u8, f32 instrument mod, u32 caster, u8, u32 counters, u32 duration, u8 level, u32 spell, u8 effect type, u32 hits, u32, u32 counters, 44 B); coin ×4, cursor coin ×4, 3 u32, thirst, hunger, AA spent, u32 5 + assigned + 5 tab values (last = unspent), 2 B; counted bandoliers (cstr + 4×{cstr, u32 id, i32 icon}, kept as `PlayerProfile::bandoliers`); counted potion belt ({cstr, u32, i32}, `potion_belt`); 4 i32; 12 u32 (resists etc.); u32 20; 4 u32; endurance; 2 u32; u32 64 + `char[64]` name; u32 32 + `char[32]` last name; birthday, account start, last login, minutes played, entitled, expansions; counted languages (bytes); u16 zone, u16 instance, f32 y, x, z, heading; u8, pvp, u8, gm; u32 guild, u8 rank, u32, u8, u32; u64 exp; u8; bank coin ×4, shared platinum, … `character_id` after 663 unknown bytes; … AA exp; …; u8 show helm; u32 rest timer; counted 1024 B; 2 u32; u8. The decoder reads every array by its own count prefix, so it follows the server's sizes (20 bandoliers × 4 items is the one fixed count).
+
+### Guild banners
+
+These are zone-session application messages. The Guild window (CGuildMgmtWnd) sends them from RequestBannerKitList
+(`0x684ad0`: the kit list request, then always the status request), `0x680a40` (the status request alone),
+SaveBannerSettings (`0x6833a0`), `0x683870` (remove) and Send_PlantGuildBanner (`0x54e340`). HandleWorldMessage
+(`0x4c3250`) passes `0x0001` to HandleBannerKitList (`0x6836c0`), `0x56c9` to `0x685670`, `0x1e50` to `0x6830c0`,
+each only while the window is open, and handles `0x4683` itself (`0x4d1aca`). The requests carry PcBase GuildID and
+UniquePlayerID (+0x20a8): the profile reader stores the u32 EQEmu writes as `char_id`, after the 343-byte block, at
+`0x57ead6`, and the installer copies it to +0x20a8 at `0x579c71`. The window's actions need guild permission 1
+Change (`0x6833a0`), 2 Plant or 3 Remove, and UpdateBannerPage also checks bit `0x1000` of PcBase's virtual +0x5c
+(`0x681b6e`), which the client reads as the profile's expansion mask (The Buried Sea; [docs/unknowns.md](Known-Gaps)).
+
+| Message | Direction | Wire | Payload |
+| --- | --- | --- | --- |
+| Open guild window | C→Z | `0x0276` | 8 B. Guild ID, character ID |
+| Request kits | C→Z | `0x0d92` | 141 B. Character ID, u8 owned-only, 32 u32 slots for unique possessed type-58 item IDs, u32 count, u32 category mask. All categories uses `0xffffffff`, otherwise one bit per category ID |
+| Kit list | Z→C | `0x0001` | 16 B header with count at +4 and the background and emblem counts at +8/+12. Rows of 137 B with kit ID, 128 B name, u8 availability and u32 description ID; the first 1023 are kept, as the original's list holds no more, and bytes past the rows are ignored |
+| Request banner status | C→Z | `0x4924` | 80 B. Character ID, guild ID, 72 reserved bytes |
+| Banner status | Z→C | `0x56c9` | 188 B (anything after is ignored). Mode +4, active kit ID +12, description ID +16, signed ms remaining +20, name +24, planted kit ID +168, two u32 pattern IDs and two RGB values in four-byte slots starting +172. Kit ID `0xffffffff` means absent. Mode 1 is ignored. Any other mode is stored and then asks again (`0x684ad0`, both requests), except mode 2 with the design editor closed (`0x685670`) |
+| Modification token | Z→C | `0x1e50` | Item ID +8 and item name +16 (up to 63 characters). ID `0xffffffff` names the requirement when the item is unavailable; Save is refused only for that ID (`0x6833a0`), with "You must have a: <item> to save change to banner settings." |
+| Save design | C→Z | `0x4377` | 24 B. Character ID, background and emblem pattern IDs, two RGB fields each with one padding byte, server-supplied modification token ID |
+| Plant or reapply style | C→Z | `0x765b` | 87 B. Kit ID +0, native actor position Y/X/Z +68/+72/+76, u8 list-row flag +80, u8 reapply flag +81. Saving reapplies an active kit using a zero vector when the native floor-distance check passes |
+| Remove | C→Z | `0x9e18` | 12 B. `0xffffffff`, guild ID, reserved u32 |
+| Update planted actor | Z→C | `0x4683` | Spawn ID +8, two pattern indices +12/+16, two tints +20/+24, NUL-terminated spawn name +28 (at most 63 bytes). Applies to an existing NPC |
+
+The client zeroes reserved bytes in its requests. Kit and status replies apply to the requested guild window
+context. The receive headers' unused fields are left uninterpreted. `OP_NewZone` +912 is the zone's banner
+placement policy (0 disallows placement, 1 permits placement, 2 permits placement and portal travel). Interactive
+type-4 spawns carry the two pattern indices and two tints after the usual status tail (`0x591e90`). The cloth uses
+both native texture layers (`0x40af50`). Stock EQEmu sends none of the banner manager replies.
 
 ### Fellowships
 

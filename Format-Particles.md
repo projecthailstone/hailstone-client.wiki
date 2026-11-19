@@ -2,13 +2,45 @@
 
 # Particles (EDD, spellsnew.eff, WLD particle clouds)
 
+## Legacy switch particles
+
+Type 53 (`0x35`) switches received through `OP_SpawnDoor` have no model. Their `door_param` selects one of the
+256 old `spells.eff` records (each `0xae8` bytes), and an active state starts that record's third stage. This is the
+separate legacy `DoParticleEffect` path (`0x521ca0`), not the EDD stage player. Waterfall cascades use this mechanism.
+
+`assets/legacy_particles.*` reads the explicit-position slots (selector 1) of that stage and resolves their sprites
+from the player's `gequip.s3d`. Each sprite is a WLD 0x26 -> 0x05 -> 0x04 -> 0x03 chain, including separate bitmap
+frames and the sprite's material. No effect records or textures are supplied by the client. Invalid file lengths,
+unresolved sprites, missing textures and unsafe slots create no fallback particles.
+
+The old stage's nonzero fields override the explicit-position cloud template: gravity, direction, radius, cone
+angle, lifetime, velocity, interval, size and RGB tint. The field called Rate is milliseconds between emissions.
+The native external-cloud converter (`0x10071640`) differs from the static WLD cloud converter: gravity comes from
+the third component of its gravity vector, cone tilt uses `(1 - angle / 512) * 100` along its horizontal direction,
+and size is multiplied by 1.5 (except the native smoke-name exception). The converter retains the sprite's material,
+frame sequence, full-lifetime opacity fade and bottom-up texture orientation. The first stage-2 slot is available at
+every level; the second and third require levels 24 and 39.
+
+`app::SwitchParticles` owns the persistent effects by door id. The normal switch runner starts each active emitter
+once, closes it with the switch, and restarts it on reactivation. Door-list replacement, zoning and disconnect
+retire the old owners. An unchanged duplicate door packet preserves the running simulation. The environment
+particle density controls these effects in both lighting modes, independently of spell effects. Day/night switch
+modes use the received game hour: mode 0 keeps the packet state, mode 1 is active at hours 5 through 18 inclusive,
+and mode 2 at night. The native mode-2 rain-screen override remains unconnected ([docs/unknowns.md](Known-Gaps)).
+
+Coverage includes synthetic parser, converter and lifecycle tests, plus installed-asset checks when `EQ_GAME_DIR`
+is set, and a test that the parsed effects are kept until `spells.eff` or `gequip.s3d` changes (each zone-in makes
+the switch manager again; `gequip.wld` is parsed only when a file's path, size or time differs). The waterfall was seen
+live on the stock PEQ test server in the Stonebrunt Mountains (effect 142). Other old effect selectors that need actor
+attachments are not implemented by this switch path.
+
 Code: `src/assets/spell_effects.{h,cpp}` (files), `src/game/particles.{h,cpp}` (stage loop, emitters), `src/render/particle_renderer.{h,cpp}` and `shaders/particle.{vert,frag}` (drawing), `src/app/spell_particles.{h,cpp}` (the game's cues). Tests: `tests/particles_test.cpp`.  Field meanings and the simulation are traced from EQGraphicsDX9.dll (CEmitterDef::CreateEmitter @0x1006c920, the emitter constructor @0x1006c4d0, the per-frame update and quad builder FUN_10072160); OpenEQ's spell effect format notes named the fields first.
 
 ## EDD
 
 The file starts with `"EDD\0"` and a 4-byte ASCII version. Version `110` is read directly: (size - 8) / 0x1a0 records; record 0 is the file's own `None` sentinel. Other versions are converted field by field and a file without the magic is the legacy headerless format with 0xc4-byte records; neither occurs in a RoF2 install (`spellsnew.edd` 2,577 records, `actoremittersnew.edd` 944, `environmentemittersnew.edd` 626) and `assets::parse_edd` refuses them.
 
-The record layout is `assets::EmitterDefinition` (offsets in its comments). Texture names are searched in `SpellEffects\`, `EnvEmitterEffects\`, `ActorEffects\`. Fields +0x13c, +0x140, +0x178 and +0x148..+0x168 are not used.
+The record layout is `assets::EmitterDefinition` (offsets in its comments). Texture names are searched in `SpellEffects\`, `EnvEmitterEffects\`, `ActorEffects\`. An emitter whose texture no folder has, that does not decode, or whose name is empty (six `spellsnew.edd` records) draws nothing (`render::particle_texture_slot`), as in the RoF2 client: EQGraphicsDX9's particle batch draw @0x10071b90 tries the three folders, then a resource already loaded under that name, and otherwise disables the batch and skips its draw (spell effect 226's impact emitter 1351 names `spear2.dds`, which no install has). A texture past Hailstone's own texture cap is not drawn either. Fields +0x13c, +0x140, +0x178 and +0x148..+0x168 are not used.
 
 ## spellsnew.eff stages
 
@@ -110,4 +142,29 @@ Placement: each placed actor's particle node owns one emitter. Its origin is the
 
 Drawing: additive (SRCALPHA, ONE), no depth writes, alpha test 1, no culling, no fog . The quad corners carry v = 1 at the top and 0 at the bottom, so the texture's last row is at the top (`ParticleRenderer::set_rows_bottom_up`): GENG00's teardrop then has its tail up, like a flame. Textures come from the zone's archives first (`set_texture_reader`).
 
-Not modelled: the node-scale suppression below about 0.05 (no shipped particle node is scaled); radial motion only for visible emitters and the object-preview context; several-bitmap sprites as flipbooks (only the first bitmap is drawn); the gequip/character clouds. EQG zones' environment emitters (`<zone>_EnvironmentEmitters.txt` over `environmentemittersnew.edd`) are drawn as fixtures too (`assets::parse_environment_emitters`, `assets/zone_fires.h`; [docs/graphics.md](Graphics)).
+WLD sprites retain every bitmap reference, including repeats, and select a whole texture for the particle's current
+frame; EDD sprites retain their atlas cells. A broken later bitmap reference rejects the sprite rather than changing
+its sequence.
+
+Character and equipment clouds: the WLD builder retains converted definitions on their skeleton bones. Dressing
+remaps held-item nodes onto the holding bone, retaining their local rest transform. `ActorEmitters` owns a separate
+WLD simulation and bottom-up renderer alongside its EDD actor list, with textures read from the character library's
+archives. Each instance keeps its own particle state; an equipment or model change replaces its effects, and a
+removed instance stops emitting. The same route serves character selection, the model viewer, item previews,
+missiles and equipment-backed server objects. Preview particles use the preview's colour/depth targets, without the world's
+soft-depth texture or two-unit camera cutoff, and retain alpha coverage outside the item mesh.
+
+The native WLD actor constructor (`0x100523b0`) and standalone creator (`0x1006adc0`) pass descriptor `+0x170` as
+opacity and manager `+0xa8` as density. This is independent of EDD `ActorParticleDensity` (`+0xac`). Actor clouds use
+the descriptor opacity and density 1, verified in the native manager constructor (`0x10070230`); external density
+configuration overrides remain untraced. Owner alpha
+and node scale are sampled each frame, without the EQG point's PESFactor.
+
+An item's directly referenced multikey default tracks retain their `ObjectAnimation` sampler (including moving
+ancestors): its node motion multiplies the baked rest transform inside the host bone's matrix. Animation data is
+shared, particle state is per instance, and equipment replacement starts a new instance clock. No named P01 or
+other clip is selected for these default tracks. The native held-item controller's sharing/epoch remains untraced.
+
+Not modelled: the node-scale suppression below about 0.05; radial motion only for visible emitters. EQG zones'
+environment emitters (`<zone>_EnvironmentEmitters.txt` over `environmentemittersnew.edd`) are drawn as fixtures too
+(`assets::parse_environment_emitters`, `assets/zone_fires.h`; [docs/graphics.md](Graphics)).

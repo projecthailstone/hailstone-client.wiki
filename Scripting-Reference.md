@@ -3,7 +3,7 @@
 # Scripting and plugin reference
 
 This page lists everything a script or plugin can use: the TLOs and their members, the spawn search words, the
-commands, the Lua modules (`mq`, `hailstone`, `ImGui`, `ui`, `eq`) and the compiled plugin SDK
+commands, the Lua modules (`mq`, `hailstone`, `ImGui`, `ui`, `hs`) and the compiled plugin SDK
 (`sdk/hailstone_plugin.h`). It is for people writing add-ons by hand.
 
 Read [docs/plugins.md](Plugins-and-Scripts) first. It covers where scripts and plugins live, how they are loaded, what a server's
@@ -25,7 +25,7 @@ this page says so.
 - [Commands for scripts](#commands-for-scripts)
 - [The `mq` module](#the-mq-module)
 - [The `hailstone` module (Lua plugins)](#the-hailstone-module-lua-plugins)
-- [Windows: `ImGui`, `ui` and `eq`](#windows-imgui-ui-and-eq)
+- [Windows: `ImGui`, `ui` and `hs`](#windows-imgui-ui-and-hs)
 - [Compiled plugins: the C SDK](#compiled-plugins-the-c-sdk)
 
 ## Conventions
@@ -75,7 +75,7 @@ Each function below names the capability it needs. [docs/plugins.md](Plugins-and
 | 0x200 | `extend` | hooks, `set_flag`, `set_*` server knowledge |
 | 0x400 | `login` | running before the zone-in |
 | 0x800 | `net` | `tcp_*` |
-| 0x1000 | `web` | `mq.web`, `eq.Web*`, `web_*`, `/url`, `/www` |
+| 0x1000 | `web` | `mq.web`, `hs.Web*`, `web_*`, `/url`, `/www` |
 
 The C names are `HAILSTONE_CAP_READ` ... `HAILSTONE_CAP_WEB`. A script asks for the bits it needs in its add-on
 manifest's `caps` ([docs/addons.md](Add-ons)).
@@ -273,6 +273,7 @@ An item in a slot. Its plain value is the item's name.
 | `Stackable` | bool | |
 | `StackSize` | int | the largest stack |
 | `Charges` | int | -1 for unlimited |
+| `TimerReady` | int | seconds left on its click reuse (the later of its own timer and its recast type's), 0 when ready; NULL for an item without a click effect |
 | `Weight` | float | |
 | `Value` | int | in copper |
 | `Type` | string | `Container`, `1H Slashing`, `Armor`, `Food`, `Scroll`, `Augmentation`, ... |
@@ -401,6 +402,8 @@ them. These commands come from MacroQuest rather than the game:
 | `/squelch <cmd>` | runs the command without its chat output |
 | `/docommand <cmd>` | runs the command (useful after `${...}` builds it) |
 | `/noparse <cmd>` | runs the command without expanding `${...}` |
+
+`/squelch`, `/docommand` and `/noparse` nest at most 16 deep in one line; past that the rest of the line is dropped.
 | `/lua run <name> [args]` \| `stop [name]` \| `pause [name]` \| `list` | scripts |
 | `/plugin list` \| `/plugin <name> [load\|unload]` | compiled plugins |
 | `/nav`, `/moveto`, `/stick` | navigation ([docs/navigation.md](Navigation#commands) "Commands") |
@@ -415,7 +418,7 @@ The global `mq` (also `require('mq')`) in every script, Lua social and Lua plugi
 | Function | Needs | What |
 |---|---|---|
 | `mq.TLO.<Name>...` | `read` | the TLOs above |
-| `mq.cmd(...)` | per command | runs a command line; its arguments are joined with spaces and `${...}` is expanded |
+| `mq.cmd(...)` | per command | runs a command line; its arguments are joined with spaces and `${...}` is expanded. A line of 2048 bytes or more is an error |
 | `mq.cmd.<name>(args...)` | per command | `mq.cmd.target('id', 5)` runs `/target id 5` |
 | `mq.cmdf(fmt, ...)` | per command | `mq.cmd(string.format(fmt, ...))` |
 | `mq.delay(ms \| '2s' \| '500ms' \| '1m' [, cond])` | | waits until the time has passed or `cond()` is true (checked each frame). A wait beyond 9e15 ms (`math.huge`) is cut to that; NaN is an error |
@@ -432,7 +435,7 @@ The global `mq` (also `require('mq')`) in every script, Lua social and Lua plugi
 | `mq.getFilteredSpawns(fn)` | `read` | those for which `fn(spawn)` is true |
 | `mq.imgui.init(name, fn)` | `ui` | `fn` is called every frame to draw with `ImGui` |
 | `mq.imgui.destroy(name)`, `mq.imgui.exists(name)` | | |
-| `mq.pickle(path, table)` | | writes the table as Lua to `path` under `mq.configDir`. Read it back with `dofile` / `loadfile`, as data: no functions |
+| `mq.pickle(path, table)` | | writes the table as Lua to `path` under `mq.configDir`. Read it back with `dofile` / `loadfile`, as data: no functions (a file whose values are or hold one is refused). A file is at most 8 MiB, and `mq.configDir` at most 1000 files or 64 MiB |
 | `mq.web.*` | `web` | the script's own browser tabs (below) |
 | `mq.luaDir` | | the script folder the script was found in |
 | `mq.configDir` | | the folder `mq.pickle` writes to: `scripts/config/`, or `scripts/config/<script>/` for a script without every capability |
@@ -470,7 +473,9 @@ whoever ran the command, both together.
 `os.date` and `os.difftime`. Tables cannot have a `__gc` finalizer.
 
 **Limits:** each script has its own Lua 5.4 state. It is paused after 3 ms without yielding and stopped if it cannot
-pause for 5 s. Its memory is capped at 256 MB.
+pause for 5 s; a long string match (a pattern that backtracks) cannot pause, and is stopped at that limit too. Once
+stopped, `pcall`, `xpcall` and `coroutine.resume` pass the stop on rather than catch it. Its
+memory is capped at 256 MB.
 
 ## The `hailstone` module (Lua plugins)
 
@@ -486,8 +491,9 @@ code. A script that registers any of these stays loaded after its main chunk ret
 | `spawns()` | every spawn in the zone as such tables, in an array sorted by id |
 | `spell(id)` | `{id, name, class_level (16 entries, 255 cannot use), timer_id, cast_time, recovery_time, recast_time (ms), mana, target_type, skill, is_skill, gem_icon, range, ae_range, push_back, duration_formula, duration_cap (ticks), spell_type, resist, resist_adj, spell_icon, category, subcategory, cast_on_you, cast_on_other, wear_off, effects}`. `effects` has 12 1-based `{effect, base, base2, max, formula}` entries. These are the raw record values |
 | `item(slot [, sub])` or `item{type, slot, sub, aug}` | `{id, name, type, item_class, classes, races, icon, stack, charges, req_level, bag_slots, click_spell, scroll_spell}`. An item with a click effect adds `click_type, click_level, click_cast_time (ms), click_recast (s), click_recast_type, click_max_charges (-1 unlimited), click_ready_in (s, 0 ready)`. `sub` is the place in a bag, from 0 |
-| `buff(i)` | `{spell_id, tics, level, caster_id}` for buff slot i (1-based), or nil when the slot is empty |
+| `buff(i)` | `{spell_id, tics, level, caster_id}` for buff slot i (1-based), or nil when the slot is empty; `tics` is as the server last sent it, negative for a permanent buff |
 | `xtarget(i)` | `{type, status, spawn_id, name}` for extended target slot i (1-based) |
+| `raid()` | the raid roster as columnar tables: `active, locked, loot_type, count, leader, target, spawn_id[], name[], group[], flags[], level[], class[], pct_hp[], pct_mana[], pct_endurance[], pet_spawn_id[], pet_pct_hp[], x[], y[], z[], distance[]` (members 1-based; `leader`/`target` 1-based, 0 none). `-1` is an unknown percentage; `flags` are the `HS_BULK_RAID_*` bits, also `hailstone.RAID_LEADER`, `RAID_GROUP_LEADER`, `RAID_MAIN_ASSIST`, `RAID_MARKER`, `RAID_WAYPOINTER`, `RAID_LOOTER`, `RAID_PRESENT` and `RAID_ME`. One table, no table per member |
 | `eqstr(id, ...)` | a game string (eqstr_us.txt) with `%1`, `%2`, ... filled; nil when there is none |
 | `zone_name(id)` | a zone's short name |
 | `server()` | `{name, host, port, world, world_host}`, the server this login is on; nil before the world login |
@@ -517,7 +523,7 @@ code. A script that registers any of these stays loaded after its main chunk ret
 | `chat(text [, color])` | | a chat line in one of the game's chat colours (15 yellow, 2 green, 6 grey, ...) |
 | `on_packet(stream, direction, opcode, fn)` | `packets` | `fn(opcode, data)` for each matching packet; `stream` is `'world'` or `'zone'`, `direction` `'in'` or `'out'`, and opcode 0 matches every packet. Return `true` to drop the packet, or a string to replace its data. Use `string.pack` / `string.unpack` for the layout |
 | `send_packet(stream, opcode, data)` | `packets` | sends a packet to the server |
-| `ui_function(name, fn)` | `ui` | a function the script's windows call as `eq.Plugin("<script>").<name>(...)` |
+| `ui_function(name, fn)` | `ui` | a function the script's windows call as `hs.Plugin("<script>").<name>(...)`. Not from a Lua social, nor `option` or `menu` |
 | `option{name, label, min, max, get, set}` | `ui` | an option in the Options window's Plugins section; `max = 1` makes a switch, otherwise a slider |
 | `menu(label, command)` | `ui` | an entry in the EQ menu's Plugins submenu that runs `command` |
 
@@ -530,6 +536,7 @@ code. A script that registers any of these stays loaded after its main chunk ret
 | `set_flag(name [, on])` | a rule switch: `wide_item_links`, `items_any_class`, `hide_any_class`, `aa_any_level`, `aa_train_all`, `augment_classes`, `research_classes`, `focus_classes`, `backstab_either_hand`, `solo_adventure` (as [`HAILSTONE_FLAG_*`](#constants)) |
 | `set_player_classes(mask)` | the player's classes, bit c-1 for class c (multiclass) |
 | `set_character_classes(name, mask)` | a character's classes at character select; 0 removes them |
+| `set_class_name(class_id, name [, short_name])` | the server's name for a player class (1-16) and its short name ("Vanguard", "VAN"), shown wherever the client names the class; nil or `""` the stock one. Display only. At most 32 bytes and 4, no control characters, else an error. The names go when the script stops, loses `extend`, or the session leaves the server; the latest caller wins ([plugins.md "Class names"](Plugins-and-Scripts#class-names)) |
 | `set_pet_list{{spawn = id, class = c}, ...}` | the player's pets, when the server allows several |
 | `set_vitals{max_hp, cur_hp, max_mana, cur_mana, max_endurance, cur_endurance}` | the server's vitals in place of the client's formulas (any subset); nil clears them |
 
@@ -572,13 +579,13 @@ the script's own Lua state and must finish within 50 ms. An error in a hook ends
 
 `command_line` is for compiled plugins only.
 
-## Windows: `ImGui`, `ui` and `eq`
+## Windows: `ImGui`, `ui` and `hs`
 
 Three Lua APIs draw windows:
 
 - **`ImGui`** is MQ's ImGui table, for an MQ-style script drawing in an `mq.imgui.init` function.
 - **`ui`** is the client's own ImGui layer, which `ImGui` is built on. The UI packs, plugin windows and scripts use it.
-- **`eq`** is the game's state and the stock windows' logic, for a UI pack's windows and the windows a plugin or Lua
+- **`hs`** is the game's state and the stock windows' logic, for a UI pack's windows and the windows a plugin or Lua
   plugin ships in its `ui/<pack>/` folder ([docs/plugins.md](Plugins-and-Scripts#plugin-windows-abi-2) "Plugin windows (ABI 2)"). Scripts do not have it.
 
 ### `ImGui` (MQ scripts)
@@ -602,7 +609,7 @@ to take MQ's argument and return order:
 Colours are `r, g, b, a` in 0..1. A value ImGui would change through a pointer comes back as a return value:
 `value, changed = ui.Checkbox('Show', value)`. `ui` needs no capability, since it only draws, except the clipboard
 functions, which raise an error unless the caller may do everything. A plugin's code sees `ui` read-only. Textures
-(`tex`) are the light userdata that functions such as `eq.ItemIcon` and `eq.SpellIcon` return, with their UV
+(`tex`) are the light userdata that functions such as `hs.ItemIcon` and `hs.SpellIcon` return, with their UV
 rectangle (`u0, v0, u1, v1`).
 
 #### Host functions (lua_host.cpp)
@@ -621,9 +628,9 @@ rectangle (`u0, v0, u1, v1`).
 | Function | Args → returns | What |
 |---|---|---|
 | Begin | (title [, open [, flags [, collapseRight]]]) → visible, open | Begin a window. open nil = no close button |
-| End | () → — | |
-| BeginChild | (id [, w, h [, border [, flags]]]) → bool | |
-| EndChild | () → — | |
+| End | () → — | Ends the window the script's last `Begin` began; any other End does nothing |
+| BeginChild | (id [, w, h [, border [, flags]]]) → bool | Call `EndChild` whatever it returns |
+| EndChild | () → — | Ends the child the script's last `BeginChild` began; any other EndChild does nothing |
 | SetNextWindowSize | (w, h [, cond=FirstUseEver]) → — | |
 | SetNextWindowPos | (x, y [, cond=FirstUseEver]) → — | |
 | SetNextWindowBgAlpha | (a) → — | |
@@ -763,7 +770,7 @@ rectangle (`u0, v0, u1, v1`).
 | IsKeyDown | (key) → bool | ui.Key value, or Ctrl/Shift/Alt/Super modifiers |
 | IsKeyPressed | (key) → bool | Went down this frame (no repeat) |
 | CaptureKeyboard | () → — | Keyboard goes to the UI next frame |
-| GetIO | () → {width, height, fps, ctrl, shift, alt, wheel, mouseDX, mouseDY, uiScale, nav_active, nav_visible, typing} | One shared table per frame. Read-only |
+| GetIO | () → {width, height, fps, ctrl, shift, alt, wheel, mouseDX, mouseDY, uiScale, nav_active, nav_visible, typing} | One shared table, its values the frame's. Read-only: a write raises an error |
 | GetTime | () → seconds | |
 | GetFrameCount | () → int | |
 
@@ -773,7 +780,7 @@ rectangle (`u0, v0, u1, v1`).
 |---|---|---|
 | BeginDragDropSource | ([flags]) → bool | |
 | SetDragDropPayload | (type, data) → bool | |
-| EndDragDropSource | () → — | |
+| EndDragDropSource | () → — | Only after a BeginDragDropSource that returned true; otherwise nothing |
 | BeginDragDropTarget | () → bool | |
 | AcceptDragDropPayload | (type) → string\|nil | |
 | EndDragDropTarget | () → — | |
@@ -783,15 +790,18 @@ rectangle (`u0, v0, u1, v1`).
 | Function | Args → returns | What |
 |---|---|---|
 | PushStyleColor | (idx, r, g, b, a) → — | idx from ui.Col |
-| PopStyleColor | ([n=1]) → — | |
+| PopStyleColor | ([n=1]) → — | Pops no more than the window's code pushed |
 | PushStyleColors | ({idx,r,g,b,a, …}) → n | Many at once |
 | PushStyleVar | (idx, x [, y]) → — | idx from ui.StyleVar |
-| PopStyleVar | ([n=1]) → — | |
+| PopStyleVar | ([n=1]) → — | Pops no more than the window's code pushed |
 | PushStyleVars | ({idx,x,y\|false, …}) → n | |
-| PushFont | ([eqFont=3]) → — | EQ UI font 1..6 |
+| PushFont | ([fontIndex=3]) → — | EQ UI font 1..6 |
 | PushChatFont | ([index=2]) → — | Chat font 0..10. Pop with PopFont |
-| PopFont | () → — | |
+| PopFont | () → — | Pops no more than the window's code pushed |
 | ChatFontSize | ([index=2]) → px | |
+| ChatTabStrip | (slot, x, y, width, height, scale, text, muted, accent, shadow [, rolled]) → bool | The modern chat's tab strip (colours as {r,g,b,a}); true when it took a right click. A pack's own chat window `Chat <slot>` only |
+| ChatTabMenu | (slot) → — | The chat context menu's rows inside an open popup. A pack's own chat window only |
+| ScrollChatTab | (slot, tabSlot, page, pageHeight, follow) → — | Keeps each tab's scroll place in the output child. A pack's own chat window only |
 
 #### Drawing (window draw list, or foreground)
 
@@ -814,23 +824,23 @@ rectangle (`u0, v0, u1, v1`).
 `SelectableFlags`, `Mouse` (Left/Right/Middle), `ButtonFlags`, `Key` (Escape, Enter, arrows, Space, A..Z, "0".."9"),
 `TabItemFlags`, `TabBarFlags`, `HoveredFlags`. Each holds a subset of ImGui's enum: see `register_ui_api`.
 
-### `eq`
+### `hs`
 
-The tables below include `eq.gamepad.*`. The **Cap** column is what a plugin's code needs to call it; `—` means
+The tables below include `hs.gamepad.*`. The **Cap** column is what a plugin's code needs to call it; `—` means
 nothing beyond `ui`. A UI pack's own code may call everything. A refused call does nothing and gives `nil`, with one
-line in the log. The list is `src/app/lua_eq_caps.cpp`; a function missing from it is taken to act and needs
+line in the log. The list is `src/app/lua_ui_caps.cpp`; a function missing from it is taken to act and needs
 `actions`. `self` means the function checks the caller itself, as each group's note says.
 
 Conventions: `[x]` is optional and `a | b` is one or the other. `name, child` is a stock window's name and a child's
 XML name (`"InventoryWindow", "IW_Money0"`). `slot` is a [possessions slot](#inventory-slots) and `bagSlot` a place
-in the bag at that slot, from 0. `eq.FirstWornSlot` (0), `LastWornSlot` (22), `FirstBagSlot` (23), `LastBagSlot` (32)
+in the bag at that slot, from 0. `hs.FirstWornSlot` (0), `LastWornSlot` (22), `FirstBagSlot` (23), `LastBagSlot` (32)
 and `CursorSlot` (33) are fields, not functions.
 
-The **item table** that `eq.Item`, `SlotItem`, `BagSlotItem`, `BankItem` and others return is `{name, id, icon,
+The **item table** that `hs.Item`, `SlotItem`, `BagSlotItem`, `BankItem` and others return is `{name, id, icon,
 count, charges, stackSize, stackable, bagSlots, weight, magic, lore, type, size, ac, hp, mana, category, sellable}`,
 plus `cooldown` (0..1 of the recast left) on the slot readers while a recast runs.
 
-#### Session and client state (lua_eq.cpp)
+#### Session and client state (lua_ui.cpp)
 
 | Function | Args → returns | What | Cap |
 |---|---|---|---|
@@ -839,6 +849,8 @@ plus `cooldown` (0..1 of the recast left) on the slot readers while a recast run
 | GameState | () → int\|nil | 1 char select, 2 char create, 5 in game; nil before | — |
 | Name | () → string\|nil | Character name | — |
 | SlotName | (slot) → string | Possessions slot name ("Primary", …) | — |
+| ClassName | (id [, short]) → string | A class's name as the client shows it, or its short name: the server's where its plugin or script named the class (`set_class_name`), else the stock one | — |
+| ClassNamesRevision | () → int | Changes whenever ClassName's answers may have | — |
 | Money | () → pp, gp, sp, cp | Carried coin | — |
 | Label | (eqType) → text [, r, g, b] | Text a game label with that EQType shows | — |
 | Gauge | (eqType) → fraction\|nil, text, value [, r, g, b] | EQType gauge: fraction 0..1, raw value (0..1000 or special negatives), tint for special values | — |
@@ -855,11 +867,11 @@ plus `cooldown` (0..1 of the recast left) on the slot readers while a recast run
 | DebugTree | () → {} | Stub: always an empty table | — |
 | VoiceChat | () → false | Stub: no voice chat | — |
 
-#### Window replacement and layout (lua_eq.cpp)
+#### Window replacement and layout (lua_ui.cpp)
 
 | Function | Args → returns | What | Cap |
 |---|---|---|---|
-| ReplaceWindow | (name [, sizable]) → shown, x, y, w, h, sized, place | Call every frame from a replacing window. Marks the stock window replaced and gives its INI place. A plugin cannot replace "PluginConsent" | — |
+| ReplaceWindow | (name [, sizable]) → shown, x, y, w, h, sized, place | Call every frame from a replacing window. Marks the stock window replaced and gives its INI place. A plugin cannot replace "PluginConsent", "AddonPolicy" nor the dialogs that act when answered (ConfirmationDialogBox, TradeWnd, GiveWnd, QuantityWnd, BazaarConfirmationWnd, GroupInvite, RespawnWnd, LargeDialogWindow, TaskSelectWnd) | — |
 | WindowShown | (name) → bool | ReplaceWindow's `shown` alone (also counts as replaced), with no place worked out | — |
 | WindowPlaced | (name, x, y, w, h [, sizable]) → — | Report where the window is this frame, stored in the UI ini | — |
 | ShowWindow | (name, show) → — | Show or hide a game window | commands |
@@ -871,7 +883,7 @@ plus `cooldown` (0..1 of the recast left) on the slot readers while a recast run
 | TakeCloseTopWindow | () → bool | Escape (close top window) went down this frame (once) | — |
 | ContextMenus | () → bool | Right click may open context menus | — |
 
-#### Stock window children, lists and controls (lua_eq.cpp)
+#### Stock window children, lists and controls (lua_ui.cpp)
 
 | Function | Args → returns | What | Cap |
 |---|---|---|---|
@@ -900,19 +912,38 @@ plus `cooldown` (0..1 of the recast left) on the slot readers while a recast run
 | ListClick | (name, child, row [, "left"\|"right"\|"double" [, column [, mods]]]) → ok | Click a list row. mods: 1 shift, 2 ctrl | actions |
 | ListHeaderClick | (name, child, column) → ok | Click a column header (0-based) | actions |
 
-#### Spell gems, buffs, cool-downs (lua_eq.cpp)
+#### Active tasks and quest journal (lua_ui_progress.cpp)
+
+| Function | Args → returns | What | Cap |
+|---|---|---|---|
+| Tasks | () → tasks | all authoritative active tasks, independent of journal visibility or selection | — |
+| OpenTask | (taskId) → bool | selects and opens an existing active task in the journal; false for an unknown ID | `commands` |
+
+`Tasks` returns an array in native task/shared/quest and slot order, plus `selectedId` (0 if none), `revision`
+and `requestTimerLeft` (seconds). Each task has `id`, `type` (0 task, 1 shared, 2 quest), `sequence`, `title`,
+`duration`, `left` (seconds; 0 when untimed), `description`, `rewards`, `details` (the combined native STML),
+`hasRewards`, `rewardSet`, `done`, `total` and `objectives`. It is empty outside the world.
+
+Objectives preserve native group/slot order. A separator is `{separator=true, group}`. A normal entry has
+`activityId`, `group`, `separator=false`, `hidden`, `optional`, `done`, `currentZone`, `text`, `status`, `zone`,
+`count` and `goal`. Hidden entries have no `count` or `goal`; their undisclosed names and locations are not
+available. `currentZone` is false for hidden objectives and those that count anywhere. `group` is the server's
+list-group value, not a parent-objective ID or an invented numbered stage. Reading tasks does not select one or
+send a request. `OpenTask` changes the journal selection and visibility, not task or tracking state.
+
+#### Spell gems, buffs, cool-downs (lua_ui.cpp)
 
 | Function | Args → returns | What | Cap |
 |---|---|---|---|
 | GemTint | (name, child) → r, g, b, a | Spell gem tint by category | — |
 | GemOverlay | (name, child, y0, y1) → top, r, g, b, a \| nil | Gem cool-down rectangle | — |
-| GemInfo | (name, child [, into [, y0, y1]]) → t | All gem looks in one call: {shown, tooltip, tex,u0,v0,u1,v1, tintR..tintA, overlay, coolR..coolA, top} | — |
+| GemInfo | (name, child [, into [, y0, y1]]) → t | All gem looks in one call: {shown, tooltip, tex,u0,v0,u1,v1, tintR..tintA, overlay, coolR..coolA, top}. `into` is filled only when it has no metatable (else a new table) | — |
 | ButtonCoolDown | (name, child, y0, y1) → top, r, g, b, a, remainingMs, reuseMs | A button's cool-down rectangle; first five answers unchanged (nil when idle), with remaining/focus-adjusted reuse milliseconds for combat ability buttons (both 0 while idle or without timing detail). Shared remaining time can exceed this ability's reuse | — |
 | BuffSlot | (name, child [, overlays]) → spellId, msLeft, name, beneficial, fade [, counter,cr,cg,cb, limit,lr,lg,lb] \| nil | Buff on a buff button. msLeft < 0 = permanent | — |
 | BuffOverlay | (name, child, "timer"\|"counter"\|"limit") → text, r, g, b \| nil | Overlay text on a buff button | — |
 | SpellGemClick | (child [, "left"\|"right"]) → ok | Cast, or forget (right) | actions |
 
-#### Hot buttons and the cursor (lua_eq.cpp)
+#### Hot buttons and the cursor (lua_ui.cpp)
 
 | Function | Args → returns | What | Cap |
 |---|---|---|---|
@@ -920,7 +951,7 @@ plus `cooldown` (0..1 of the recast left) on the slot readers while a recast run
 | HotButtonFace | (name, child) → {color={r,g,b}, lua, running, enabled, cooldown, overlay, tooltip} \| nil | A social's face extras | — |
 | HotButtonChecked | (name, child) → bool | Drawn pressed (a pet command that is on) | — |
 | HotButtonState | (name, child [, y0, y1]) → {checked, left, cooldown, top, color, tint} \| nil | Check and cool-down state | — |
-| HotButtonInfo | (name, child [, into [, y0, y1]]) → t | HotButton + Face + State in one table (kind, label, tex…, social, color, lua, running, enabled, faceCooldown, overlay, tooltip, state, checked, left, cooldown, top, tint, iconAlpha) | — |
+| HotButtonInfo | (name, child [, into [, y0, y1]]) → t | HotButton + Face + State in one table (kind, label, tex…, social, color, lua, running, enabled, faceCooldown, overlay, tooltip, state, checked, left, cooldown, top, tint, iconAlpha). `into` as GemInfo's | — |
 | ClickHotButton | (name, child [, "left"\|"right"\|"rightheld" [, x, y]]) → ok | Use the button, or open its menu (at x, y) | actions |
 | PickUp | (window, child [, row]) → ok | Drag from a child: its hotbutton goes on the cursor | actions |
 | PressButtonFrom | (window, child [, row]) → ok | Run the hotbutton a drag would make (a pad's "use"). Not for hot bars | actions |
@@ -928,7 +959,7 @@ plus `cooldown` (0..1 of the recast left) on the slot readers while a recast run
 | ClearCursorButton | () → — | Drop the cursor's hotbutton | actions |
 | CursorAttachment | () → {icon, iconRect, rect, quantity, font, spell, coin, …} \| nil | What the mouse carries. Images are {texture,u0,v0,u1,v1}, rects are {x,y,w,h}. Money on the cursor has `coin` (0 pp .. 3 cp) and its count in `quantity`, and no `icon` | — |
 
-#### Items, bags, item jobs, item preview (lua_eq.cpp)
+#### Items, bags, item jobs, item preview (lua_ui.cpp)
 
 | Function | Args → returns | What | Cap |
 |---|---|---|---|
@@ -951,7 +982,7 @@ plus `cooldown` (0..1 of the recast left) on the slot readers while a recast run
 | ItemPreviewImage | (w, h [, "marketplace"]) → tex\|nil | The preview's 3D view for this frame | — |
 | ItemPreviewControl | (what [, x [, y [, view]]]) → — | "rotate", "pan", "zoom" or "reset" the preview camera | — |
 
-#### Parcels (lua_eq.cpp)
+#### Parcels (lua_ui.cpp)
 
 | Function | Args → returns | What | Cap |
 |---|---|---|---|
@@ -961,7 +992,7 @@ plus `cooldown` (0..1 of the recast left) on the slot readers while a recast run
 | SendParcel | (to, note, count [, place]) → err\|nil | Send the picked item (or the item at `place`) | actions |
 | SendParcelMoney | (to, note, pp, gp, sp, cp) → err\|nil | Send money | actions |
 
-#### Menus (lua_eq.cpp)
+#### Menus (lua_ui.cpp)
 
 | Function | Args → returns | What | Cap |
 |---|---|---|---|
@@ -974,14 +1005,14 @@ plus `cooldown` (0..1 of the recast left) on the slot readers while a recast run
 | GameMenuHover | (menu, row) → — | Hover a row | — |
 | GameMenuClose | () → — | Close the menus | — |
 
-#### Compass (lua_eq_misc.cpp)
+#### Compass (lua_ui_misc.cpp)
 
 | Function | Args → returns | What | Cap |
 |---|---|---|---|
 | CompassStrips | () → left1, left2, w, degrees \| nil | Compass strip offsets and the shown heading | — |
 | CompassMarkers | () → {x…} | Window x of the client's compass points | — |
 
-#### Bank and trade (lua_eq_exchange.cpp)
+#### Bank and trade (lua_ui_exchange.cpp)
 
 | Function | Args → returns | What | Cap |
 |---|---|---|---|
@@ -990,11 +1021,11 @@ plus `cooldown` (0..1 of the recast left) on the slot readers while a recast run
 | CursorCoin | () → button, amount \| nil | Coin on the cursor (0 pp .. 3 cp) | — |
 | TradeState | () → {npc, partner, requested, open, myReady, theirReady} \| nil | Open trade or give window | — |
 
-#### Inventory manager (lua_eq_inventory_manager.cpp)
+#### Inventory manager (lua_ui_inventory_manager.cpp)
 
 | Function | Args → returns | What | Cap |
 |---|---|---|---|
-| AllItems | () → {{item, place, where, slot, sub, bag, kept, stale}} | Everything worn, carried, banked and shared. item has extra fields (value, noTrade, temporary, attuned, reqLevel, recLevel, equipSlots, tradeskill, augment, usable, tribute, noDestroy, stats). stale: a banked row from the bank as last seen (eq.BankSeen), not in reach | — |
+| AllItems | () → {{item, place, where, slot, sub, bag, kept, stale}} | Everything worn, carried, banked and shared. item has extra fields (value, noTrade, temporary, attuned, reqLevel, recLevel, equipSlots, tradeskill, augment, usable, tribute, noDestroy, stats). stale: a banked row from the bank as last seen (hs.BankSeen), not in reach | — |
 | ItemsRevision | () → inv, keep | Change counters | — |
 | BankSeen | () → live, age | live: the bank's rows are the bank as the server has it now; else they are the copy as last seen at a bank, age seconds ago (nil: never seen) | — |
 | ItemKept | (id) → bool | Item is marked Keep | — |
@@ -1004,7 +1035,7 @@ plus `cooldown` (0..1 of the recast left) on the slot readers while a recast run
 | BulkItems | (mode, {place…} [, dry]) → count, err\|nil | Bulk "sell", "destroy", "tribute" or "withdraw" (bank to your packs, never equipped) of the chosen items; Keep-marked items are refused | actions |
 | TakeItemSearch | () → text\|nil | /finditem's search, once | — |
 
-#### Abilities (lua_eq_abilities.cpp)
+#### Abilities (lua_ui_abilities.cpp)
 
 | Function | Args → returns | What | Cap |
 |---|---|---|---|
@@ -1012,7 +1043,7 @@ plus `cooldown` (0..1 of the recast left) on the slot readers while a recast run
 | UsableSkills | () → {{id, name, combat, remaining}} | Skills the Actions window takes | — |
 | UseSkill | (id) → ok | Use a skill as its hot button does | actions |
 
-#### Ability book (lua_eq_abilitybook.cpp)
+#### Ability book (lua_ui_abilitybook.cpp)
 
 | Function | Args → returns | What | Cap |
 |---|---|---|---|
@@ -1020,12 +1051,12 @@ plus `cooldown` (0..1 of the recast left) on the slot readers while a recast run
 | AbilityBookState | () → {classes={{id,name}}, autoskill={on, allowed, held, list={{key, endurance, mana, targetHp, targetHpAbove, selfHp, when, keepBuff}}}} | Book and autoskill state | — |
 | AbilityBookUse | (key) → ok | Use the ability | actions |
 | AbilityBookFavorite | (key, on) → — | Toggle favourite | commands |
-| AbilityBookAutoskill | (key, on) → — | Add to or remove from the autoskill list | commands |
+| AbilityBookAutoskill | (key, on) → — | Add to or remove from the autoskill list | commands, actions |
 | AbilityBookAutoskillMove | (key, delta) → — | Move in the list (-1 / +1) | commands |
-| AbilityBookAutoskillRule | (key, endurance, mana, targetHp, targetHpAbove, selfHp, when, keepBuff) → — | Set an entry's rule | commands |
+| AbilityBookAutoskillRule | (key, endurance, mana, targetHp, targetHpAbove, selfHp, when, keepBuff) → — | Set an entry's rule | commands, actions |
 | AbilityBookAutoskillEnable | (on) → — | Autoskill master switch | actions |
 
-#### Achievements and rewards (lua_eq_achievements.cpp, lua_eq_rewards.cpp)
+#### Achievements and rewards (lua_ui_achievements.cpp, lua_ui_rewards.cpp)
 
 | Function | Args → returns | What | Cap |
 |---|---|---|---|
@@ -1049,7 +1080,7 @@ through `tonumber`. Definition indices and wire ids are unsigned 32-bit integers
 server granted a reward. The full table shapes and cache rules are in [docs/dev-ui.md](Developer-UI), under the
 achievement and reward-selection APIs.
 
-#### Spell book and spell sets (lua_eq_spellbook.cpp)
+#### Spell book and spell sets (lua_ui_spellbook.cpp)
 
 | Function | Args → returns | What | Cap |
 |---|---|---|---|
@@ -1062,57 +1093,65 @@ achievement and reward-selection APIs.
 | ShowSpell | (id [, temporary]) → — | Open the spell display window | commands |
 | SpellDetails | (id) → title, stml \| nil | Spell display text | — |
 | DisplaySpellId | (n) → spellId\|nil | Spell id of the nth open spell display (1-based) | — |
-| DisplayItemData | (n) → {id, icon, name, lore, value, stackCount, damage, delay, itemType, favor} \| nil | nth open item display's data (`stack_count` and `item_type` are kept too) | — |
+| DisplayItemData | (n) → {id, icon, name, lore, value, stackCount, damage, delay, itemType, favor, scrollSpell, focusSpell, procSpell, wornSpell, clickSpell} \| nil | nth open item display's data (`stack_count` and `item_type` are kept too); the spell fields are its effects' spell IDs, 0 for none | — |
 | SpellSets | () → {{name, inUse, spells={id\|-1 ×12}} ×10} | Spell sets | — |
 | SaveSpellSet | (name [, spells]) → n\|nil | Save the gems (or the given spells) as a set | commands |
 | EditSpellSet | (n, name, spells) → n\|nil | Rename a set and replace its spells | commands |
 | MemorizeSpellSet | (n) → ok | Memorize set n (1-based) | actions |
 | DeleteSpellSet | (n) → — | Delete set n | commands |
 
-#### Character stats and /who (lua_eq_stats.cpp, lua_eq_social.cpp)
+#### Character stats and /who (lua_ui_stats.cpp, lua_ui_social.cpp)
 
 | Function | Args → returns | What | Cap |
 |---|---|---|---|
 | CharacterStats | () → {hpRegen, manaRegen, enduranceRegen, hpRegenBase, manaRegenBase, enduranceRegenBase, maxHp, maxMana, maxEndurance, maxHpBase, maxManaBase, maxEnduranceBase, ac, defense, weight, maxAir, maxLevel} \| nil | Computed stats that no label shows | — |
 | WhoResults | () → count, {{name, level, class, race, raceName, guild, zone, anonymous, roleplay, afk, linkdead, trader, buyer, offline, line}} | Last /who reply | — |
 
-#### Chat windows (lua_eq_chat.cpp)
+#### Chat windows (lua_ui_chat.cpp)
 
 `slot` is a chat window, 1..32.
 
 | Function | Args → returns | What | Cap |
 |---|---|---|---|
-| ChatWindows | () → {{slot, title, main, tells, tab, select, tellsIn, tabs={{title, unread, tell}}}} | Shown chat windows | — |
+| ChatWindows | ([into]) → {{slot, title, windowTitle, main, tells, tab, select, tellsIn, tabs={{slot, title, unread, tell, scrollbar, flash, flashColor, highlighted}}}} | Shown chat windows. `into` is refilled in place (its records are reused at the next call) | — |
 | ChatText | (slot [, version [, names [, stamps [, incremental]]]]) → version [, lines [, reset, count]] | STML lines of the tab that is up. The incremental form gives only the new lines | — |
 | ChatInfo | (slot) → font, active, default, scrollbar, here | Tab font, active, default channel, scrollbar, Always Chat Here | — |
 | ChatSubmit | (slot, text) → — | Send a typed line (goes through the command filter, so the caller's caps apply) | — |
-| ChatTakeFocus | (slot [, typed]) → text, replace \| nil | Text for the input when a chat key fires (Link All too) | — |
-| ChatHistory | (slot, older) → text\|nil | Step through lines sent before | — |
+| ChatTakeFocus | (slot [, typed]) → text, replace \| nil | Text for the input when a chat key fires (Link All too). Nil to plugin code | — |
+| ChatHistory | (slot, older) → text\|nil | Step through lines sent before. Nil to plugin code | — |
 | ChatCycleReply | (text, back) → text\|nil | Tab / Shift+Tab reply cycling | — |
-| ChatPage | (slot) → -1\|1\|nil | PageUp / PageDown for this window, once | — |
-| ChatLink | (slot, message, data) → — | A link clicked in the output (27 item, 1001 name) | commands |
+| ChatPage | (slot) → -1\|1\|nil | PageUp / PageDown for this window, once. Nil to plugin code | — |
+| ChatLink | (slot, message, data) → — | A link clicked in the output (27 item, 1001 name, 1002 achievement). An item link's data in ChatText's STML is `x` and the tag as hex, so the sender's text cannot add markup; a raw tag is taken too | commands |
 | ChatActivate | (slot) → — | Make it the active window | commands |
 | ChatMenu | (slot) → — | The window's context menu at the mouse | — |
 | ChatSetAlwaysHere | (slot, on) → — | Always Chat Here | commands |
 | ChatNewWindow | ([title]) → slot\|nil | New chat window | commands |
-| ChatCloseWindow | (slot) → — | Close a window and its tabs | commands |
+| ChatCloseWindow | (slot) → — | Close a window and its tabs (not the one holding Main Chat) | commands |
 | ChatNewTab | (slot [, title]) → tab\|nil | New tab in this window | commands |
-| ChatCloseTab | (slot, tab) → — | Close a tab | commands |
+| ChatCloseTab | (slot, tab) → — | Close one tab; its channels go back to Main Chat (Main Chat itself stays) | commands |
+| ChatSplitTab | (slot, tab) → slot\|nil | Give a tab a window of its own | commands |
+| ChatJoinTab | (slot, tab, targetSlot) → bool | Move a tab to another window | commands |
+| ChatReorderTab | (slot, tab, delta) → bool | Move a tab left (negative) or right | commands |
+| ChatCombineTabs | (targetSlot) → count | Move every other window's tabs into this one | commands |
+| ChatSetWindowTitle | (slot, title) → bool | Rename the window (apart from its tabs) | commands |
+| ChatSetTabFlash | (slot, tab, on) → bool | A background tab flashes for new lines | commands |
+| ChatSetTabFlashColor | (slot, tab [, rgb]) → bool | Its colour, 0xRRGGBB; nil for red | commands |
+| ChatSetTabScrollbar | (slot, tab, on) → bool | The tab's output scrollbar | commands |
 | ChatSelectTab | (slot, tab) → — | Bring a tab up | commands |
-| ChatSetTitle | (slot, title) → — | Rename the tab | commands |
+| ChatSetTitle | (slot, title [, tab]) → — | Rename the tab that is up, or the given one | commands |
 | ChatFilters | (slot) → {{id, group, name, on, menu, parent}} | Route rows for the tab; menu and parent are stable group IDs | — |
 | ChatFilterGroups | () → {{id, parent, name}} | Filter menu hierarchy; parent 0 is the root | — |
 | ChatSetFilter | (slot, id\|groupName, on) → — | Route a channel here or back to main | commands |
 | ChatSetFont | (slot, font) → — | Tab font index | commands |
 | ChatDefaultChannels | () → {names} | Channel menu items (0-based order) | — |
 | ChatSetDefault | (slot, index) → — | Default channel for the tab | commands |
-| ChatClear | (slot) → — | Empty the tab | commands |
+| ChatClear | (slot [, tab]) → — | Empty the tab that is up, or the given one | commands |
 | ChatTellWindows | () → bool | Tells open a window per player | — |
 | ChatSetTellWindows | (on) → — | Set that | commands |
-| ChatHitModes | () → {{name, mode, modes={names}}} | Melee report categories | — |
-| ChatSetHitMode | (index, mode) → — | 1-based index (7 = ALL) | commands |
+| ChatHitModes | () → {{id, name, mode, modes={names}}} | 1..6 melee, 7 ALL, 8 direct spell damage, 9 DoT damage, 10 healing, 11 HoT healing; ALL mode is -1 when mixed | — |
+| ChatSetHitMode | (index, mode) → — | Indices above; 0 Normal, 1 Abbreviated, 2 Number Only (Miss Only for melee misses); 7 sets all categories | commands |
 
-#### Hot bars and icon selection (lua_eq_hotbar.cpp)
+#### Hot bars and icon selection (lua_ui_hotbar.cpp)
 
 | Function | Args → returns | What | Cap |
 |---|---|---|---|
@@ -1121,7 +1160,7 @@ achievement and reward-selection APIs.
 | HotBarSetting | (bar, name) → value | Bar 1..10: "PercentSize", "ShowKeyMap" or "ShowSpinner" | commands |
 | HotBarMenu | (bar [, x, y]) → ok | The bar's window menu | — |
 
-#### Social editor (lua_eq_socialedit.cpp)
+#### Social editor (lua_ui_socialedit.cpp)
 
 | Function | Args → returns | What | Cap |
 |---|---|---|---|
@@ -1133,7 +1172,7 @@ achievement and reward-selection APIs.
 | CurrentSocial | () → n\|nil | Social a press is running | — |
 | StopSocial | () → — | /stopsocial | actions |
 
-#### Lua socials (lua_eq_luasocial.cpp)
+#### Lua socials (lua_ui_luasocial.cpp)
 
 | Function | Args → returns | What | Cap |
 |---|---|---|---|
@@ -1147,13 +1186,13 @@ achievement and reward-selection APIs.
 | LuaSocialExport | (n [, t]) → text | Share text | — |
 | LuaSocialImport | (text) → t \| nil, why | Parse share text | — |
 | LuaComplete | (before) → start, {names} | Editor completion | — |
-| LuaSocialEditRequest | () → n\|nil | A social the editor was asked to open | — |
+| LuaSocialEditRequest | () → n\|nil | A social the editor was asked to open (taken once). Nil to plugin code | — |
 | OpenLuaSocialEditor | (n) → — | Open the Lua social editor | commands |
 | FreeSocial | () → n\|nil | First empty social | — |
 | SocialToCursor | (n) → ok | Social as a hot button on the cursor | actions |
 | SocialColors | () → {{r,g,b} ×20} | Social colours | — |
 
-#### Map, atlas and zones (lua_eq_map.cpp)
+#### Map, atlas and zones (lua_ui_map.cpp)
 
 | Function | Args → returns | What | Cap |
 |---|---|---|---|
@@ -1182,7 +1221,7 @@ achievement and reward-selection APIs.
 | ShowZoneMap | ([zone]) → — | Map window shows another zone (or own) | — |
 | MapZoneShown | () → long, short, own | Zone the map shows | — |
 
-#### Item comparison (lua_eq_compare.cpp)
+#### Item comparison (lua_ui_compare.cpp)
 
 The item against what the player wears ([docs/item-compare.md](Item-Comparison)). `c` = {usable, whyNot, notes, slots = {{slot, slotName, current, verdict, score, changes = {{key, name, before, after, delta, weight}}, weaponBefore, weaponAfter, gained, lost}}}, the best swap first; nil for no comparison.
 
@@ -1192,7 +1231,7 @@ The item against what the player wears ([docs/item-compare.md](Item-Comparison))
 | CompareSlotItem | (window, child) → c\|nil | The item in a window's item slot (as SlotItem) | — |
 | CompareBagSlotItem | (bagWindow, index) → c\|nil | The item in a bag window's slot | — |
 
-#### Find window (lua_eq_find.cpp)
+#### Find window (lua_ui_find.cpp)
 
 | Function | Args → returns | What | Cap |
 |---|---|---|---|
@@ -1203,7 +1242,7 @@ The item against what the player wears ([docs/item-compare.md](Item-Comparison))
 | FindNpcWalk | (id) → ok, why | Walk there (/nav) | move |
 | FindOpen | ([open]) → bool | Find window state (get or set) | commands |
 
-#### Gamepad: `eq.gamepad.*` (lua_eq_gamepad.cpp)
+#### Gamepad: `hs.gamepad.*` (lua_ui_gamepad.cpp)
 
 | Function | Args → returns | What | Cap |
 |---|---|---|---|
@@ -1228,24 +1267,27 @@ The item against what the player wears ([docs/item-compare.md](Item-Comparison))
 | gamepad.drop_cursor | () → ok | Drop the cursor item on the ground | actions |
 | gamepad.takes_b | () → — | A window closes itself on B this frame | — |
 
-#### Plugins (lua_eq_plugins.cpp)
+#### Plugins (lua_ui_plugins.cpp)
 
-`self`: from a plugin's code these reach only that plugin's own entries. PluginConsent and AnswerPluginConsent are
-refused to plugin code (nil / false).
+`self`: from a plugin's code these reach only that plugin's own entries. PluginConsent, AnswerPluginConsent,
+AddonPolicy and AddonPolicyAction are refused to plugin code (nil / false).
 
 | Function | Args → returns | What | Cap |
 |---|---|---|---|
 | Plugin | (name) → p\|nil | Plugin object: p.name, p.owner, p.f() calls, p.call('f') | self |
 | PluginOptions | () → {{plugin, owner, name, label, min, max, value}} | Plugin options | self |
 | SetPluginOption | (plugin, name, value) → — | Set a plugin option | self |
-| PluginMenu | () → {{plugin, owner, label, command}} | Plugin menu entries | self |
-| PluginMenuClick | (i) → — | Run entry i's command as its owner | self |
+| PluginMenu | () → {{plugin, owner, label, command}} | Plugin menu entries (a plugin's own alone) | self |
+| PluginMenuClick | (i) → — | Run entry i of PluginMenu's list as its owner | self |
 | PluginConsent | () → {server, serial, warning, plugins={{name, file, size, sha256, short}}} \| nil | Pending consent question for the server's compiled plugins | self |
-| AnswerPluginConsent | (true\|false\|nil) → ok | Answer it (nil = ask later) | self |
+| AnswerPluginConsent | (true\|false\|nil, serial) → ok | Answer the question with that serial (nil = ask later); false when it is not the one pending | self |
+| AddonPolicy | () → {serial, message, can_retry} \| nil | A server's required add-on that failed in the world; the same table until the failure changes. nil to plugin code and to an interface Hailstone does not ship | self |
+| AddonPolicyAction | ("retry", serial) → ok | The player's Retry: the failed required add-ons are tried again once. False when stale or not retriable; the client's own interface's file only | pack |
 
-#### Scripts (lua_eq_scripts.cpp)
+#### Scripts (lua_ui_scripts.cpp)
 
-`self`: Run, Stop, Pause and Autorun are refused to plugin code.
+`self`: Run, Stop, Pause and Autorun are refused to plugin code. Scripts gives plugin code only the row of a script
+named as its tag, and no folders.
 
 | Function | Args → returns | What | Cap |
 |---|---|---|---|
@@ -1255,7 +1297,7 @@ refused to plugin code (nil / false).
 | ScriptPause | (name) → ok | Pause | self |
 | SetScriptAutorun | (name, on) → ok | Character autorun | self |
 
-#### In-game browser (lua_eq_web.cpp)
+#### In-game browser (lua_ui_web.cpp)
 
 `self`: plugin code needs the 'web' permission and reaches its own tabs only. WebOpenExternal works only from the
 player's own windows.
@@ -1276,16 +1318,16 @@ player's own windows.
 | WebMessages | (tab) → {strings} | Page posts since the last call (plugin tabs only) | self |
 | WebOpenExternal | (url) → ok | Open in the system browser (http(s)) | self |
 
-#### Pre-game: login, server and character select, creation (lua_eq_pregame.cpp)
+#### Pre-game: login, server and character select, creation (lua_ui_pregame.cpp)
 
 `self`: these give nil / false to plugin windows (`plugin_window()`). The views take a `[revision]` argument and
 return `true` while nothing changed. Reading a view draws that screen in the client's place.
 
 | Function | Args → returns | What | Cap |
 |---|---|---|---|
-| LoginScreen | ([revision]) → view\|true\|nil | Login view: revision, busy, status, servers, accounts, characters, gameFolders, addons{…} and more (the comment in src/app/lua_eq_pregame.cpp lists them) | self |
+| LoginScreen | ([revision]) → view\|true\|nil | Login view: revision, busy, status, sessionTicketAvailable (no token value), servers, accounts, characters, gameFolders, addons{…} and more (the comment in src/app/lua_ui_pregame.cpp lists them) | self |
 | LoginSet | (field, value) → — | Edit a login field ("name", "host", "port", "username", "password", "ui", "remember", …) | self |
-| LoginDo | (action [, arg [, value]]) → ok | Login buttons: "login", "quit", "play", "select", "save", "delete", update* and addon* actions, … | self |
+| LoginDo | (action [, arg [, value]]) → ok | Login buttons: "login", "resume_token" (consume a returned token for this endpoint), "quit", "play", "select", "save", "delete", update* and addon* actions, … | self |
 | ServerSelect | ([revision]) → {revision, busy, status, server, servers={{name, status, canJoin, favorite}}, selected, last, addonHint}\|true\|nil | Server select view | self |
 | ServerSelectDo | (action [, i]) → ok | "select", "play", "favorite" or "back" | self |
 | CharacterSelect | ([revision]) → {revision, busy, status, world, server, scene, selected, characters={{name, level, race, raceName, classes, className, classShort, zone, canGoHome, homeQuestion}}}\|true\|nil | Character select view | self |
@@ -1367,6 +1409,7 @@ or -1 and say so in the chat window. Only call these on the client's thread, fro
 | `server_config_dir`, `character_config_dir` | | `servers/<profile>/plugin-config/<name>/` and the character's; 0 before there is one |
 | `imgui_context()` | `ui` | for `ImGui::SetCurrentContext` (build with the client's Dear ImGui version) |
 | `set_active`, `set_flag`, `set_player_classes`, `set_character_classes`, `set_pet_list`, `set_vitals` | `extend` | as in the `hailstone` module |
+| `set_class_name(class_id, name, short_name)` | `extend` | as in the `hailstone` module; NULL or `""` the stock name; refused input changes nothing and logs a line (once). Added later in ABI 3: test `HAILSTONE_HOST_HAS(host, set_class_name)` |
 | `get_player`, `get_spawn(id)`, `next_spawn(after_id)`, `get_spell(id)`, `get_item(slot)`, `get_buff(i)`, `get_xtarget(i)` | `read` | fill the [structs](#structs); `next_spawn` from 0 walks every spawn by id. Indexes are 0-based |
 | `eqstr(id, args, count, out, size)` | `read` | a game string with `%1`.. filled; -1 when there is none |
 | `zone_name(id, out, size)` | `read` | a zone's short name |
@@ -1380,8 +1423,13 @@ or -1 and say so in the chat window. Only call these on the client's thread, fro
 | `close_spell_book`, `clear_spell_recovery`, `set_window_pet(id)`, `inspect_item(id, augments)` | `actions` | |
 | `max_camera_distance`, `set_max_camera_distance(d)` | `actions` | |
 | `open_bank(banker)` | `actions` | the bank window at a spawn (0 the player), without a banker's checks. Added later in ABI 3: test `HAILSTONE_HOST_HAS(host, open_bank)` first |
-| `get_buff_data_bulk(out, size)`, `get_pet_buff_data_bulk(out, size)`, `get_spawns_data_bulk(out, size)` | `read` | every buff slot of the player (`size` must hold every buff and song slot, RoF2's 1798 bytes, or 0 comes back; one record more, 1827, brings the discipline slot, the last), the pet window's buffs, or every spawn in the zone (`size` at least 4096, or 0 comes back; 4112 for any record), as packed records in the machine's byte order (layout in [docs/plugins.md](Plugins-and-Scripts) "Buff and spawn records"); returns the bytes written. Added later in ABI 3: test `HAILSTONE_HOST_HAS(host, <field>)` first |
-| `add_ui_function(name, fn, user)`, `remove_ui_function` | `ui` | a function the plugin's windows call as `eq.Plugin("<name>").<name>(...)` |
+| `get_buff_data_bulk(out, size)`, `get_pet_buff_data_bulk(out, size)`, `get_target_buff_data_bulk(out, size)`, `get_spawns_data_bulk(out, size)` | `read` | every buff slot of the player (`size` must hold every buff and song slot, RoF2's 1798 bytes, or 0 comes back; one record more, 1827, brings the discipline slot, the last), the pet window's buffs, the current target's buffs (an 8-byte `HS_Bulk_ListHeader`, i32 `count` of records written then i32 `total` the client holds, then as many records as fit, each followed by its caster's name; the header alone, 0 and 0, with no target or before the server sent the target's buffs; 0 bytes below 8), or every spawn in the zone (`size` at least 4096, or 0 comes back; 4112 for any record), as packed records in the machine's byte order (layout in [docs/plugins.md](Plugins-and-Scripts) "Buff, spawn, extended target and raid records"); returns the bytes written. Added later in ABI 3: test `HAILSTONE_HOST_HAS(host, <field>)` first |
+| `get_buff_name_data_bulk(out, size)` | `read` | every buff slot of the player as `get_buff_data_bulk` gives them, with each caster's name in place of its spawn id: each 29-byte record followed by the name (`size` must hold every buff and song slot with their names, or 0 comes back; the discipline slot comes when its record and name fit too; layout in [docs/plugins.md](Plugins-and-Scripts) "Buff, spawn, extended target and raid records"); returns the bytes written. Added later in ABI 3: test `HAILSTONE_HOST_HAS(host, get_buff_name_data_bulk)` first |
+| `get_avail_aa_data_bulk(out, size)`, `get_avail_disc_data_bulk(out, size)` | `read` | the owned alternate abilities by ability (group) id, or the combat abilities by spell id, each with its name: an 8-byte `HS_Bulk_ListHeader` (i32 `count` of records written, i32 `total` the client holds), then `count` records (i32 id, i32 name size, the name's bytes), as many whole records as fit, so `count < total` means the buffer was too small (layout in [docs/plugins.md](Plugins-and-Scripts) "Buff, spawn, extended target and raid records"); returns the bytes written, 0 below 8. Added later in ABI 3: test `HAILSTONE_HOST_HAS(host, <field>)` first |
+| `get_xtarget_data_bulk(out, size)` | `read` | every extended target slot: type, spawn id, aggro meter percent and HP percent, 16 bytes a slot, as many whole records as fit (layout in [docs/plugins.md](Plugins-and-Scripts) "Buff, spawn, extended target and raid records"); returns the bytes written. Added later in ABI 3: test `HAILSTONE_HOST_HAS(host, get_xtarget_data_bulk)` first |
+| `get_raid_data_bulk(out, size)` | `read` | the raid roster: a 40-byte `HS_Bulk_RaidHeader`, then one `HS_Bulk_RaidData` per member, as many whole records as fit; the header says `active` 0 and `count` 0 outside a raid. Step records by the header's `recordSize` for `count` of them; `total` is the roster's member count, so `count < total` means the buffer was too small. Returns the bytes written. Added later in ABI 3: test `HAILSTONE_HOST_HAS(host, get_raid_data_bulk)` first |
+| `cursor_origin()` | `read` | how the item on the cursor got there: `HAILSTONE_CURSOR_ORIGIN_UNKNOWN` (0, also empty), `_INVENTORY` (1, the player's pickup) or `_SERVER` (2, the server put it on the empty cursor); [docs/plugins.md](Plugins-and-Scripts) "The cursor item's origin". Added later in ABI 3: test `HAILSTONE_HOST_HAS(host, cursor_origin)` first |
+| `add_ui_function(name, fn, user)`, `remove_ui_function` | `ui` | a function the plugin's windows call as `hs.Plugin("<name>").<name>(...)` |
 | `arg_count`, `arg(i, out)`, `arg_field(i, key, out)` | | a UI function's arguments |
 | `out_value`, `out_begin_array`, `out_begin_table`, `out_key`, `out_end` | | a UI function's result |
 | `add_option(name, label, min, max, get, set, user)` | `ui` | an option in the Options window |
@@ -1440,8 +1488,11 @@ so a plugin built against an older SDK keeps working. Names are copied in, cut t
 | `HailstoneSpell` | `id, name[64], class_level[16] (255 cannot use), timer_id, cast_time_ms, recovery_time_ms, recast_time_ms, mana, target_type, skill, is_skill, gem_icon` |
 | `HailstoneItem` | `id, name[64], item_type, item_class, classes, races, icon, stack_count, charges, click_spell, scroll_spell` |
 | `HailstoneItemSlot` | `type` (0 the player's possessions), `slot`, `sub` (-1 the slot itself), `aug` (-1 none); no `size` |
-| `HailstoneBuff` | `spell_id` (0 empty), `tics, level, caster_id` |
+| `HailstoneBuff` | `spell_id` (0 empty), `tics` (unsigned: a permanent buff's negative count as its bits, 0xffffffff for -1), `level, caster_id` |
 | `HailstoneXTarget` | `type, status, spawn_id, name[64]` |
+| `HS_Bulk_ListHeader` | `count, total` (8 bytes, before the records of `get_target_buff_data_bulk`, `get_avail_aa_data_bulk` and `get_avail_disc_data_bulk`; `count < total`: the buffer was too small) |
+| `HS_Bulk_RaidHeader` | `size, version, count, recordSize, leaderIndex, targetIndex, active, locked, lootType, total` (`total` is the roster's member count; step records by `recordSize`) |
+| `HS_Bulk_RaidData` | `slot, spawnID, group, flags, level, classID, pctHPs, pctMana, pctEndurance, petSpawnID, petPctHPs, x, y, z, distance, name[64]` |
 | `HailstoneServer` | `name[128], host[128], port, world[128], world_host[128]` |
 | `HailstoneMapSpawn` | `color` (0xRRGGBB), `layer` (0..3), `label[64]` |
 | `HailstoneWho`, `HailstoneWhoEntry` | a `/who` reply (see the header) |
@@ -1463,6 +1514,7 @@ so a plugin built against an older SDK keeps working. Names are copied in, cut t
 | `HAILSTONE_VITAL_*` | `MAX_HP` 0x01, `CUR_HP` 0x02, `MAX_MANA` 0x04, `CUR_MANA` 0x08, `MAX_ENDURANCE` 0x10, `CUR_ENDURANCE` 0x20 |
 | `HAILSTONE_SLOT_CURSOR` | 33 |
 | `HAILSTONE_TCP_MAX` | 8 |
+| `HS_BULK_RAID_*` | `LEADER` 0x001, `GROUP_LEADER` 0x002, `MAIN_ASSIST` 0x004, `MARKER` 0x008 (the member holds the raid Marker role), `WAYPOINTER` 0x010, `LOOTER` 0x020, `PRESENT` 0x080, `ME` 0x100; 0x040 is reserved (no offline flag is kept) |
 
 [docs/plugins.md](Plugins-and-Scripts#server-extensions-abi-2) "Server extensions (ABI 2)" explains what each flag does. "The names up to 0.6" there covers the old
 `nmsc_*` names, which still build and load.

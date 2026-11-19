@@ -20,6 +20,8 @@
 - [Plugins and Scripts](Plugins-and-Scripts)
 - [Scripting Reference](Scripting-Reference)
 - [Developer UI](Developer-UI)
+- [UI API](UI-API)
+- [UI API Reference](UI-API-Reference)
 
 **Server owners**
 

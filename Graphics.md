@@ -47,6 +47,42 @@ client with the same variables (and `HAILSTONE_GPU_IPC_SERVER_PID` set to the br
 private, as before. `HAILSTONE_GPU_BENCHMARK=1` logs the client's presented frames and the time spent waiting for
 the lease and for shared frames' fences.
 
+## Transient plugin geometry
+
+The generic world geometry service (`sdk/hailstone_world_geometry.h`) accepts complete, transient batches of
+colored triangles or one-pixel lines. A producer supplies the final world positions and compositing order;
+`render/WorldGeometryRenderer` never invents terrain heights. It depth-tests against the current scene with
+reverse Z, blends premultiplied linear-light color without writing depth, and writes the temporal reactive mask
+through the same scene attachments as the target ring. Thick lines, outlines and glyphs are authored triangles.
+The per-frame budget admits at most 256 batches and 98,304 vertices; invalid inputs and repeated owner/tag pairs
+cannot consume unbounded validation work. Buffers belong to fenced frame slots.
+
+The app offers a current scene frame only when its connection, zone, instance and scene epoch match the loaded
+collision scene. Effect floor queries choose the highest upward-facing drawn opaque/masked surface at or below
+the caller's ceiling: terrain, static props (passable parts included), current animated scenery, doors and placed
+scenery. A separate visual mesh uses the same selected smoothed terrain and replacement objects as the renderer;
+movement keeps its original mesh. It is rebuilt with the scene and unavailable during a scene rebuild or failed
+upload. Invisible collision, transparent materials, undersides and movement-only ladder slabs are excluded. These
+are visual surfaces, separate from movement floor policy; NPC/player/pet meshes, dropped items, missiles and
+placement ghosts are excluded. The producer bounds the ceiling to the desired layer; missing surfaces remain
+missing. Actor anchors use the model transform prepared for this render attempt, including the displayed position,
+model origin and mount seat, with a separate plausibility-checked floor sample when available. A hidden or clipped
+actor can have a prepared model pose: this is not evidence of visibility. Connection retirement, zoning, skipped
+render attempts and renderer failure withdraw the service, and changed scenery transforms or animation time
+advance its collision revision. Masked surfaces use their mesh footprint; this CPU query does not sample texture alpha.
+Animated visual surfaces use the renderer's exact clock, independently of the fixed-step movement pose. The
+optional surface-patch query clips current upward scene faces against a producer triangle, proves coplanar union
+coverage by polygon subtraction, and returns an interior witness and its highest source face for a mismatch.
+Off-grid or thin props cannot be certified flat just because point samples missed them. Coverage holes, incomplete
+enumeration, numeric uncertainty and exhausted shared work never produce a planar certificate.
+
+A recorded receipt means all admitted vertices reached `vkCmdDraw` for the exact batch identity. A submitted
+receipt additionally means the real frame reached a successful queue submission. A presented receipt means
+`vkQueuePresentKHR` accepted that real frame (`VK_SUCCESS` or `VK_SUBOPTIMAL_KHR`); an optional generated frame
+cannot confer a receipt on it. None of these receipts proves visible pixels, lack of occlusion or physical display.
+`world_geometry_probe` checks actual recording, frame submission/presentation and PNG readback for winding,
+alpha blending, depth occlusion, foreground geometry and lines without game assets.
+
 ## The frame
 
 `render::VkContext` (`src/render/vk_context.h`):
@@ -70,21 +106,316 @@ The 3D view can take a rectangle of the window (/viewport, `VkContext::set_scene
 its size (`FrameInfo::extent`, with its place in `FrameInfo::offset`), the post pass draws into that rectangle (its
 push constant's offset gives the scene texel under each pixel) and clears the rest of the image to black; the UI still
 covers the whole window, and the app maps the nameplates and mouse picking onto the rectangle
-(`ClientApp::view_area_`).
+(`ClientApp::view_area_`). A move of the rectangle is taken at once; a new size makes the scene targets again (a
+device wait and every target rebuilt), so it waits until the size has held for 4 frames, or at most 30 frames after
+it first changed (`render::SceneResizeDebounce`, render/swapchain_size.h): dragging an edge does not stall every
+frame, and the old rectangle is drawn meanwhile.
 
 The scene can be drawn below the view's size and upscaled (`display.render_scale`, `SceneOptions::render_scale`,
-50 .. 100 %): the scene targets are made at the view's size times the scale (`render::scaled_extent`, each side
+33 .. 100 %, `render::kMinRenderScalePercent`): the scene targets are made at the view's size times the scale (`render::scaled_extent`, each side
 rounded), and `FrameInfo::extent` is that size, so the scene's projection, AO, SSR and bloom all work at it; the view's
 rectangle in the window (picking, nameplates) is unchanged. Below 100 % `begin_overlay` runs AMD FidelityFX FSR 1
 (`third_party/fsr1`, MIT; spatial, no motion vectors): `post.frag` draws into a 10-bit image at the scene's size,
 tonemapped and sRGB-encoded as FSR 1 wants it and without the dither; `shaders/fsr_easu.frag` (EASU, edge-adaptive)
 brings it up to the view's size; `shaders/fsr_rcas.frag` (RCAS) sharpens that by `display.sharpness` into the
 swapchain and adds the dither. The UI is drawn after, at the window's own size. Textures keep their LOD bias (none
-yet). A temporal upscaler (FSR 2/3.1, which needs motion vectors and jitter) is the next step (Roadmap).
+yet). With `display.upscaler = taa` the temporal upscaler takes FSR 1's place (Temporal upscaling, below).
+
+### Worker threads
+
+The frame hands some of its own loops to a small pool of worker threads (`core/worker_pool.h`): one fewer than the
+machine's hardware threads, at most 6 (`core::default_worker_count`), or `display.worker_threads` (0: none, every loop
+on the main thread). `core::parallel_for` splits a loop into chunks that the workers and the main thread take in turn;
+without a pool (the tests, the tools) or from inside a worker it runs the loop inline. What runs there:
+
+- The characters' posing and skinning (`render::ActorRenderer::prepare`): each drawn instance's slice of the frame's
+  bones is given out on the main thread (the culling and the bone budget, in order), the instances are posed and
+  skinned on the workers, each into its own slice (`ActorRenderer::pose_instances`), and the motion history is kept on
+  the main thread after. An actor's bones as drawn (`drawn_bone`: its effects, its name plate, spells on it) are posed
+  once a frame and kept until the spawn is drawn again (`ActorRenderer::cached_bone_world`).
+- The particle quads (`render::ParticleRenderer::draw`). Modern: after the sort, each particle has its own six
+  vertices in the buffer. Classic: the particles each emitter shows are counted on the workers, the emitters' places
+  are given out in order up to the buffer's size, then their quads are built on the workers. A particle that turns
+  out to show nothing after its place was given out (a quad past its depth offset) is written as six vertices at one
+  point, which draw no pixel.
+- The actor effects' step (`app::ActorEmitters::simulate_async`): once the frame is recorded, each attached emitter's
+  place is read from the poses as drawn (on the main thread), then both particle systems step on a worker while the
+  frame is submitted and the next one begins; every other call on them waits for the step. The next frame draws the
+  result, from the same poses the step used before (those drawn the frame before), the particles' own time one frame
+  behind. The item previews' emitters still step inline; the tests take both ways (the constructor's `async`).
+- The scene's command recording (`render::SceneRecorder`, `display.parallel_record`). Each draw between `begin_scene`
+  and the scene's end is a job in a lane: a renderer's own draws share its lane, and the characters, the spawn boxes,
+  the target ring and the isometric markers share one (the markers ask the character renderer's caches, and the
+  spawn boxes take the set the characters drew). At `begin_translucent` and before the name plates, the lanes are
+  recorded at once, a lane's jobs in order on one thread (`render::SceneLanes`), each job into a secondary command buffer of its own
+  (`VkCommandBufferInheritanceRenderingInfo` from `VkContext::scene_inheritance`, the viewport and scissor from
+  `set_scene_state`), and the buffers are executed in the order the jobs came, so the draws and their order are as
+  they were. The scene's renderings then begin with `VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT`
+  (`VkContext::set_scene_secondary`). Each frame slot keeps a command pool per lane, reset when the slot comes round.
+  Off (or without workers), the jobs run at once into the frame's own command buffer. A queued draw runs at the
+  flush, so what it reads must not change between its `add` and the flush: the frame sets the zone renderer's distant
+  land (`set_distant`, `set_distant_hidden`) before it queues the first draw.
+- The shadow layers' command recording (a second `render::SceneRecorder`, made without `scene`, under the same
+  `display.parallel_record`): the sun's cascades, then the cover and water maps when they are drawn. Each layer is a
+  target of its own (`VkContext::shadow_inheritance`, its viewport, scissor and depth bias from `set_shadow_state`),
+  and each renderer (the zone, the characters, the doors and objects) a lane, so a renderer's layers are recorded in
+  order on one thread while the others record theirs (`render::SceneLanes` keeps each job's lane and target). Every
+  layer's rendering then begins with secondary contents (`begin_shadow_cascade`'s `secondary`) and executes its
+  buffers in the inline order. The point-light cubes are still
+  drawn inline.
+- The other spawns' movement (`game::WorldState::smooth`): the vehicles' riders are stepped first on the main thread
+  (each reads its vehicle), then every other spawn on the workers, each wholly on one thread, so the result does not
+  depend on which. Its floor, region and contact probes only read the zone and its doors; the contact probe sweeps
+  doors into a buffer of each thread's own (`ZoneMoveWorld::set_contact_probe_per_thread`).
+- A zone's load (`ClientApp::load_zone`): once the zone's data is final, its collision mesh, moving parts, ladders
+  and ambient probe are built as background tasks while the main thread makes the zone's GPU objects, and each is
+  waited for where it was built before.
+
+A character's skeleton is posed at most once a frame for the bones its effects, spells and name plate ask for
+(`ActorRenderer::drawn_bone`); the poses of spawns no longer drawn are dropped once a second, not each frame.
+
+### Temporal upscaling
+
+`display.upscaler = taa` (read at start-up, as `display.msaa`; the viewer's `--upscaler taa`) draws the scene jittered
+and resolves it over the frames into a picture at the view's size: anti-aliasing at a render scale of 100 and
+upscaling below it. It is the groundwork a temporal upscaler from outside (FSR 3.1) needs too, run through one of our
+own first (Roadmap 6). `render/temporal.h` holds the maths, `VkContext::begin_overlay` the passes:
+
+1. **One sample.** The scene targets are single-sampled whatever `display.msaa` says: the resolve smooths the edges,
+   and the motion and depth it reads are taken per pixel. Alpha-tested cut-outs lose MSAA's alpha-to-coverage.
+2. **Jitter.** Each frame the scene's projection is moved by a sub-pixel offset (`VkContext::projection_jitter`,
+   `render::jittered`): Halton (2, 3) from its second point, in a cycle of 8 x (view / scene)^2 frames (8 at a
+   render scale of 100, 32 at 50; FSR 2's count), so every view pixel sees samples near it. Only the scene's draws
+   take it: picking, the name plates, the map overlay, the sun's place for the shafts and the culling of spawns to
+   pose keep the plain projection. The app gives that plain camera to `VkContext::set_temporal_view`; a frame that
+   does not (no 3D scene) is drawn without the temporal path and drops the history.
+3. **Prep** (`shaders/temporal_prep.frag`, at the scene's size, two targets): the scene with its AO applied (the AO is
+   lighting, so it goes in before the resolve, which then smooths its pattern too; the post pass does not apply it
+   again), and each pixel's motion in UV to where it was a frame ago (RG16F). The motion is rebuilt from the depth
+   with `render::reprojection`, last frame's view-projection times this frame's inverse, worked in double through
+   the cameras' relative motion so that zone coordinates in the tens of thousands keep sub-pixel precision, wherever
+   no draw wrote a motion of its own (step 6); where one did, that is taken. The reactive mask (step 6) goes on in
+   the colour's alpha.
+4. **Resolve** (`shaders/taa_resolve.frag`, at the view's size): each view pixel gathers the 3 x 3 scene samples round
+   it, weighted by a Gaussian fit of Blackman-Harris by their jittered distance; takes the nearest surface's motion
+   among them (edges move with what is in front); reads last frame's history there through a 5-tap Catmull-Rom;
+   clips it in YCoCg to the samples' mean +- 1.25 standard deviations (inside their extremes); and blends. Colours are
+   compressed by their exposed luma while mixed, so one bright pixel cannot dominate. The history's alpha holds the
+   weight it has gathered: this frame adds how near a sample fell to the pixel's centre in view pixels (0 .. 1), the
+   history keeps at most 12 (`kHistoryMaxWeight`; each frame is then at least 1/12 of the result), less the further
+   the clip pulled it, and at most 4 once the motion passes 32 view pixels a frame (resampling softens it). A new,
+   dropped or off-screen history takes the frame as it is. Two histories (RGBA16F) are written in turn.
+5. **Post** at the view's size: `post.frag` reads the history in the scene's place (`post_taa_sets_`); the distance
+   blur and the shafts read the scene-sized depth through `depth_texel` and UVs. The bloom is still made from the
+   scene at its own size. With `display.sharpness` above 0, the post pass draws into a 10-bit image and RCAS
+   sharpens it into the swapchain, as under FSR 1; at 0 it draws straight into the swapchain.
+
+6. **The draws' own motion and the reactive mask.** Under a temporal upscaler (and with `independentBlend`, which
+   every desktop driver has; without it the camera's motion is all there is) the scene has three colour
+   attachments: the colour, the object motion (RGBA16F: the motion in red and green, cleared to `kMotionUnset`;
+   blue below) and the reactive mask (R8, cleared to 0). Every scene pipeline is made for them through `VkContext::scene_rendering` and `scene_blends`, which mask
+   off what its shader does not write (`SceneOutput`); the item previews, drawn into targets of their own, keep the
+   colour alone. The scene shaders read the temporal block (the shared scene set's binding 5,
+   `shaders/motion.glsl`: this frame's and last frame's plain view-projection), which `begin_scene` writes into the
+   frame's commands, and write each vertex's place now and a frame ago as `o_motion`:
+   - the zone: its plants' wind sway at last frame's wind clock (`SceneLighting::time.y`, kept per zone renderer);
+     the rest of it stands still, so its motion is the camera's, drawn exactly;
+   - characters: their bones a frame ago, kept per spawn (`ActorDraw::motion_key`) and written after this frame's at
+     `kMaxBones` in the same buffer; a spawn new this frame, or with another number of bones, moves with the camera.
+     They are kept on the CPU (`render::BoneHistory`), and both halves are built there and copied into the buffer at
+     once: it is write-only memory to the CPU, so nothing is read back from it;
+   - doors, objects, placed items, the placement ghost and missiles: their transforms a frame ago, kept per thing
+     (`ObjectRenderer::Instance::motion_key`), written after this frame's at `kMaxInstances`;
+   - flora and the lawn: their sway and the wind at last frame's clock (`Push::time.y`); the pushing spawns' bend
+     is taken as it is now.
+   The opaque passes write the motion; the characters' blended parts (a see-through shield, hair: `MotionReactive`)
+   write their motion too, over what shows through them, with their depth in blue, as they write none (frame
+   generation takes the nearer of it and the depth buffer, or a glass shield's pixels follow the background and it
+   breaks up; temporal_prep.frag passes blue on in `motion_`); the characters' additive parts (an ice shield's
+   glowing rim, a glow: `MotionReactiveWhereSeen`) do the same only where they add something to see (more than 0.02
+   in a channel: the shader's alpha, 0 or 1, blends the motion in), so a faint glow spread past the body leaves what
+   is behind it alone, while the rim no longer stays behind with the background as the character turns, flung off in
+   pieces in the generated frame; the blended and additive draws (the zone's water,
+   glass and glows, the characters' additive glows and the objects' blended parts, particles, fire, spell bolts, rain
+   and snow, the target ring, the isometric silhouette) write the reactive mask, `shaders/reactive.glsl`: the larger of their alpha and
+   brightness, at most 0.9, blended to the largest over the pixel (water a third of that, or its waves would keep no
+   history). The resolve keeps that much less of the history. The sky and the spawns' stand-in boxes write neither.
+   Under FSR 1 the same shaders run with the colour alone; the validation layer then warns once that locations 1 and
+   2 are not drawn into, which is harmless.
+
+The history is dropped when the scene targets are made again (a resize, a new render scale), on zone-in
+(`VkContext::reset_history`), on a frame without the temporal path, and when the camera jumps between two frames
+(`render::camera_cut`: more than 200 units, or a turn of more than 0.5 radians: a teleport, a camera switch; not the
+chase camera pushed in by a tree and out again, tens of units in a frame, which the motion follows exactly).
+
+Open ([docs/todo.md](To-Do)): a negative texture LOD bias below a render scale of 100; the bloom from the resolved picture;
+the held items and other attachments drawn as characters without a motion key.
+
+### AMD FSR 3.1
+
+`display.upscaler = fsr3` (the viewer's `--upscaler fsr3`) runs AMD FidelityFX FSR 3.1's upscaler in the resolve's
+place, on the same groundwork: one sample, the jitter, `temporal_prep.frag`'s colour (with the AO) and motion, the
+history dropped as above. The post pass then reads its output at the view's size (`post_fsr3_set_`, as it reads
+the history through `post_taa_sets_` under `taa`); `display.sharpness` drives FSR's own RCAS (0 skips it) and our RCAS pass does not run.
+
+- **What is vendored**: only the upscaler's GLSL (`third_party/fidelityfx`, FidelityFX SDK tag v1.1.4, the upscaler
+  3.1.4, MIT; its README lists the source paths and two local changes). SDK 2.x ships the Vulkan upscaler only as
+  signed prebuilt DLLs under a binary-only licence, so it is not used. Nor are the SDK's runtime and Vulkan backend:
+  `render::Fsr3Upscaler` (`src/render/fsr3_upscaler.cpp`) is Hailstone's own host side, following the SDK's
+  `ffx_fsr3upscaler.cpp`: the internal images (the pairs that alternate by frame, the luminance pyramid, the
+  reactive and lock masks), the constants, the clears and the dispatch order (prepare inputs, luma pyramid, shading
+  change pyramid, shading change, prepare reactivity, luma instability, accumulate, RCAS). The binding tables are the
+  passes' own `FSR3UPSCALER_BIND_*` numbers; descriptor sets are written each frame, one set per pass per frame in
+  flight.
+- **Shaders**: `cmake/Shaders.cmake` (`hailstone_add_fsr3_shaders`) compiles each pass once as compute with glslc or
+  glslangValidator, no AMD tool: HDR colour, reverse depth, motion vectors at the render size without jitter, 32-bit maths,
+  the history reprojected with FSR's Lanczos table (the permutation AMD's runtime picks on its own GPUs; the reference
+  Lanczos, which it keeps elsewhere, computes a sin() per tap and doubled the accumulate pass on an Intel Iris Xe); accumulate twice, with and without sharpening (`fsr3_*.spv`).
+- **Inputs as FSR wants them**: our jitter (`jitter_px_`) is FSR's `jitterOffset` as it is (a texel's unjittered
+  place is `t + 0.5 - jitter` in both), and its cycle length is ours (FSR's count rounded up: 15 against its 14 at a
+  render scale of 75, the same at 50 and 100); our motion (UV to last frame's place) goes in with a scale of 1; near,
+  far and the vertical field of view are read back from the plain projection. Exposure is FSR's automatic one (its
+  frame info), so nothing else is passed; the frame time is measured between FSR frames.
+- **Device**: storage images in FSR's formats (R8, R16F, RG16F: `shaderStorageImageExtendedFormats`, enabled when
+  present) and quad subgroup operations in compute (`render::Fsr3Upscaler::supported`, `DeviceCaps::fsr3`). Without
+  them `fsr3` falls back to `taa` with a log line.
+- **Why 32-bit**: AMD's runtime picks a 16-bit permutation (`FFX_HALF=1`) where the device has 16-bit floats, but
+  in the vendored 3.1.4 it has nothing to give. The accumulate pass, most of the cost, has no 16-bit code (compiled
+  with `FFX_HALF=1` it holds no 16-bit float), and the luma and shading change pyramids' 16-bit SPD callbacks are
+  stubs (`SpdLoadSourceImageH` and `SpdLoadH` return 0, `SpdStoreH` stores nothing). Tried on an Intel Iris Xe, the
+  pyramids looked 13 times faster because they did nothing: the picture came out about 9 % darker (the exposure from
+  an empty pyramid) and softer. Writing those callbacks would save at most about 0.3 ms there.
+- **Timing**: with `HAILSTONE_FSR3_TIMING` set, GPU timestamps round the clears and each pass
+  (`Fsr3Upscaler::timing_summary`); the viewer's `--frames` logs their means ("FSR 3.1 GPU time"). On an Intel Iris
+  Xe (1280x720 from 858x482) FSR 3.1 takes 3.9 ms, the accumulate pass 2.0 of them; on an RX 9060 XT 0.26 ms.
+- **Motion and reactive mask**: the same as the resolve's (Temporal upscaling 6): the draws' own motion in
+  `motion_`, and the scene's reactive mask as FSR's (`Fsr3Upscaler::Inputs::reactive`; none, FSR's default of 0,
+  without `independentBlend`).
+
+### Upscaler providers
+
+`display.upscaler = <name>` (the viewer's `--upscaler <name>`), where `<name>` is an upscaler add-on in
+`upscalers/<name>/` ([docs/addons.md](Add-ons#upscalers) "Upscalers"), runs that add-on's temporal upscaler in FSR 3.1's place
+(`render::Upscaler::External`). This is how upscalers the client cannot ship come in: Intel XeSS and AMD FSR 4 are
+closed binaries, so each is an add-on of its own repository, built against `sdk/hailstone_upscaler.h` (MIT;
+[docs/plugins.md](Plugins-and-Scripts#upscaler-providers) "Upscaler providers" has the interface) and NOTICE.md's add-on exception. The client never names,
+links or ships any of them.
+
+- **Loading** (`render/upscaler_provider.*`): at the start, before the Vulkan instance, from a copy of its folder in
+  `cache/upscalers/<name>-<key>/` (the key from its files' names, sizes and times; a box set's windows share one), so
+  the add-on manager can replace the folder while the copy is loaded. No server sends one; a server's opted-in
+  add-on policy can require, allow or block one, checked against the loaded copy as the character enters
+  ([docs/plugins.md](Plugins-and-Scripts#opt-in-add-on-policies) "Opt-in add-on policies").
+- **The device**: the provider names the instance and device extensions and the Vulkan 1.0 to 1.3 features it needs,
+  and may chain feature structs of extensions of its own (`gather_extra_features`); `VkContext` turns them on beside
+  its own when the loader and the GPU have the extensions and the core features (`missing_names`,
+  `missing_features`, `add_features`), and otherwise goes on without the provider. The provider checks its extension
+  structs' features itself, and says no for another vendor's GPU.
+- **The frame**: the same inputs as FSR 3.1 (`temporal_prep.frag`'s colour with the AO, the depth, the motion and the
+  reactive mask, at the scene's size, `SHADER_READ_ONLY_OPTIMAL`), the jitter in FSR's convention, the camera's planes
+  and field of view, the exposure, the frame time and a reset on a cut; it writes `fsr3_output_` (RGBA16F at the
+  view's size, in `GENERAL`), which the post pass reads as under FSR 3.1. A memory barrier before the call makes the
+  inputs readable by any stage, and one after makes the output readable by the post pass. The colour carries
+  `TRANSFER_SRC` and the output `TRANSFER_DST` as well, for a provider that copies. Frame generation follows the same
+  motion as under the other temporal upscalers. A provider that sharpens (`HAILSTONE_UPSCALER_SHARPENS`) gets
+  `display.sharpness`; for any other the client's RCAS runs after it, as under `taa`.
+- **Falling back**: a provider that is not installed, does not load, says no at any step, or lacks something on this
+  GPU is dropped with a line in the log; the client then runs FSR 3.1, or `taa` where the GPU cannot run FSR 3.1. One
+  that fails a frame is dropped at the next frame (the scene targets are made again, the device idle), and `taa` runs
+  from then on.
+- **The example** (`plugins/example/upscaler/example.c`, built into `build/hailstone/upscalers/example/`) stretches the
+  colour with a linear blit: no accumulation, only the plumbing. `--upscaler example` runs it.
+
+### Frame generation
+
+`display.frame_gen = true` (Options > Frame Generation, shown with a temporal upscaler; the viewer's `--frame-gen`)
+presents a frame made between each two real ones. It needs `taa` or `fsr3`: their motion (`motion_`, the draws' own
+and the camera's) and depth are what it follows; under `fsr1` it stays off with a log line. It is Hailstone's own,
+fed by the engine, not a layer guessing motion from finished images; the choices of what to show where the two frames
+disagree follow kettle-framegen (the same author's BSD-3 Vulkan layer; no code taken). `render/frame_gen_logic.h`
+holds the decisions (unit tested), `render::FrameGen` (`src/render/frame_gen.cpp`) the GPU side.
+
+1. **Pictures without the UI.** The post pass draws into one of two pictures (`pictures_`, `kUpscaleFormat`, the
+   view's size; written in turn) instead of the swapchain, and the UI draws into an image of its own (`overlay_`,
+   the swapchain's format, cleared transparent, premultiplied). The in-between frame is made from pictures alone, so
+   text and windows never warp; each presented image is the picture with the UI laid over it (`fg_composite.frag`,
+   which also encodes sRGB for an sRGB swapchain).
+2. **Motion at the in-between time** (`fg_scatter.comp`, two runs): each pixel of this frame is moved back along its
+   motion to where it stood at t = 0.5 (`kFrameGenTime`); the nearest depth that lands on each place wins (reverse
+   Z, atomic max on the depth's bits), and the winner's motion is written there. What moves in front covers what is
+   behind, as in the frame. The first run also marks where each pixel was a frame ago, with its depth (the keys at
+   the last frame's places), so step 4 can tell a last-frame sample that was hidden behind something nearer.
+3. **Holes** (`fg_fill.comp`): a place nothing landed on shows something this frame does not, because it is being
+   covered between the two frames. It takes the motion of the farthest of the marks bordering it, looked for in eight
+   directions out to 32 pixels (the background's: a hole is half as wide as the background moves against what
+   covers it, tens of pixels as the camera turns past a still character), with that mark's depth, and is flagged, so
+   the synthesis takes it from the last frame alone; with no mark near, it is flagged with no motion. A crack is
+   not a hole: a place with the same surface (depths within 5 %) marked a few pixels away on two opposite sides
+   (four pixels each way, along a row, a column or a diagonal) is a surface whose pixels spread apart between the
+   frames (a character turning, or nearing the camera: close up the whole body is a grid of them). It takes the
+   nearer side's motion and the synthesis blends it as usual, unless this frame shows something nearer along that
+   motion (then it is the background behind a thin figure, a hole after all). Taken for holes, the cracks read the
+   last frame along the background's motion, tens of pixels away while the camera turns, and sprinkled the
+   character with specks of whatever was there (its shield, its gloves).
+4. **The in-between frame** (`fg_synth.frag`, the view's size): each pixel samples this frame (back along the motion)
+   and the last one (forward). The motion is at the scene's size and the pixel at the view's, so of the 3 x 3 motion
+   texels round it the one along which the frames agree best is taken, nearer ones favoured and farther ones held
+   back (the background's motion agrees through a figure thinner than it moves, a sword, and would cut it out). Where
+   they agree it blends them by the time; a flagged pixel takes the last frame, or, where the last frame had
+   something nearer at that place, this frame along the motion when nothing nearer covers it there; and in neither
+   frame (the background between a character's legs, behind the other leg in each, or a thin sword the background
+   passes behind) the nearest sample of either frame round its own place that shows background, out to 64 pixels in
+   eight directions. Before, only the last frame was looked in, out to 16 pixels, and the gap between the legs
+   took the other leg's colour, a second leg. What is seen through a glass shield counts as covered: its colour is
+   the shield's too, and would lay a second shield beside it; a pixel whose last-frame sample lands where something nearer
+   was then (the keys at the last frame's places, the 3 x 3 round it) came out from behind it and takes this frame,
+   however alike the colours (a dark character against a dark world turning behind it); one whose sample of this
+   frame lies at the edge of something nearer (this frame's depth round it: the picture's anti-aliased outline of a
+   character, carried along the background's motion, would draw the character's outline beside it) takes the last
+   frame; anything else that disagrees was uncovered and takes this frame; a sample off the screen takes the other
+   frame. The reactive mask's pull towards this frame is left out in a hole, where this frame shows what covers the
+   place (a see-through copy of the character over water, rain or a spell beside it otherwise).
+   Where the reactive mask is set (particles, spells, rain: no motion of their own) it takes this frame along the
+   motion, sharp, rather than two copies a little apart.
+5. **Presenting**: a second swapchain image is acquired (`Frame::generated_available`) and both are submitted
+   together, the in-between frame presented first. FIFO is forced whatever `display.vsync` says, and the swapchain
+   gets one image more (`swapchain_image_count`, min + 2): waiting for the second image is what holds the game to
+   half the refresh, so the two presents alternate evenly. With fewer images (a surface's maximum) the second is
+   taken only when one is free. No frame is made across a cut, a reset, a resize or the first frame after any of them,
+   nor across a camera snap of more than 8 units (`kFrameGenMaxStep`: the chase camera pushed in by a tree, or
+   zoomed; running moves it a unit or two a frame, and a frame half way through a snap uncovers half the scene at
+   once): `frame_gen_ready`. The real frame is then shown twice (`frame_gen_repeat`, as kettle-framegen shows the
+   nearer real frame), keeping the pace of two images a frame; alone, it was a hitch on top of the cut.
+
+Cost and limits: two small compute passes at the scene's size and two full-screen draws at the view's per real frame,
+plus one composite more. The game reacts up to one real frame later. A moving thing the depth does not hold (glass,
+water's surface) follows what is behind it; thin edges can leave a pixel-wide trace where they were about to cover the
+background, and a thin, fast-swinging part (a sword) can break up as the camera turns.
+
+Measuring it: the model viewer stands an animated character in a zone and `--orbit D` circles the camera round it at
+D degrees a second (a still character against a turning world, as the player sees their own). With `--frame-dt`
+both viewers' clocks step exactly, and a timed run (`--frames`) takes no input, so two runs agree to the pixel: a run
+at half the step renders the frame the in-between one stands for, the truth to compare it with. At a 60 fps base the
+mean error round the character against that truth went from 2.37 to 1.32 at 360 degrees a second (two runs of the
+same frame: 0.98), from 1.74 to 1.02 at 180 (0.84), and at a 30 fps base from 2.29 to 1.44 at 180 (1.00), against
+4.8 .. 6 for a plain blend or the nearer real frame. Crack filling and the search of both frames then took it to
+1.28 at 360 (floor 0.96), 1.35 at 180 on a 30 fps base (1.01) and 1.19 at 90 (1.14); the larger gain was live, as
+Hailtest (an ice shield) in the arena at 3076 x 1366 with the camera turning, where the specks and the second leg
+were plain to see. `--spin D` turns the models on the spot instead (the player turning with the camera fixed); at
+20 degrees a frame (800 a second at a 40 fps base, FSR 3.1) an ice shield's rim, drawn additively, had the
+background's motion and left a second outline behind: 2.42 round the character (floor 0.86), 1.97 once the
+additive parts carried their motion. `--screenshot-generated`
+saves the in-between frame with the real one after it (`FILE_real`) for a side-by-side look: the viewer's last frame
+(with the one before as `FILE_prev`), and in the client every screenshot, the input script's `shot` too; the
+viewer's `--frames` log counts the in-between frames presented. The
+performance window shows its rates, skips, pacing and GPU time (`VkContext::frame_gen_stats`, [docs/dev-ui.md](Developer-UI)); the
+generated GPU time is only a frame's that synthesised an in-between frame, not one that showed the real frame twice.
 
 Screenshots copy the presented swapchain image, so the swapchain asks for `TRANSFER_SRC` when the surface offers it;
 where it does not, a screenshot is refused with a log line (and a chat line for the screenshot key) instead of an
-invalid copy. The swapchain is made again when the window's framebuffer size changes from the size it was made for,
+invalid copy. The readback is 4 bytes a pixel, so it is also refused when the swapchain is not 8-bit RGBA or BGRA
+(`render::screenshot_format_supported`): a surface that offers no such format with sRGB colour space gets its first
+format, which may be FP16 or 10-bit HDR. A surface that reports no format at all fails the swapchain's creation. The swapchain is made again when the window's framebuffer size changes from the size it was made for,
 not whenever the surface's `currentExtent` differs from the window's size.
 
 Uploads do not wait for the GPU. `render::UploadBatch::submit` records its copies (and mip blits) into a command buffer
@@ -101,8 +432,8 @@ read, so a long build (the zone's) holds at most a budget of it (32 MB) rather t
 synchronous, for the context's own one-off work. What a frame in flight (or an upload) may still use is handed to
 `VkContext::retire` instead of destroyed after `vkDeviceWaitIdle`: it goes once the frame being recorded, every
 upload submitted before and any `frames_ahead` more are done (`render/retire_queue.h`; the UI's textures take one
-more frame, as ImGui's draw lists are built before their frame begins). A `ZoneRenderer` is let go this way, so a
-neighbour zone freed mid-frame no longer stalls the frame. A recreated swapchain is made with `oldSwapchain`, and the
+more frame, as ImGui's draw lists are built before their frame begins). A `ZoneRenderer` is let go this way, so freeing it
+does not stall the frame. A recreated swapchain is made with `oldSwapchain`, and the
 old one and its present semaphores are retired two frames on: `vkDeviceWaitIdle` does not cover a present's wait.
 
 The ImGui textures (`ui/imgui_vk_textures.h`: the UI art, icon sheets, browser tabs) come from descriptor pools of the
@@ -110,25 +441,56 @@ client's own, a new one made when they fill, with a set layout defined as the ba
 most 1024 files (`kMaxFiles`); past that the one asked for least recently is retired.
 
 In the modern lighting the scene is split for the water. The zone's opaque draws (`render::ZonePhase::Opaque`, with
-the water held back), the placed objects and the characters go first. `begin_translucent` then ends rendering and
+the water held back), the placed objects and the characters' opaque and alpha-tested parts (`render::ActorPhase::Opaque`)
+go first. `begin_translucent` then ends rendering and
 copies the resolved colour and depth (sample 0) into images that `shadow_set()` binds as 1 and 2. Drawing then goes
 on into the same targets (stored and loaded, the multisampled ones too): the grass (opaque, but left out of the copies
-so the target ring lies on the ground under it), then `ZonePhase::Translucent`: the water first, then the blended and
-additive draws.
+so the target ring lies on the ground under it), then the characters' blended and additive parts
+(`ActorPhase::Translucent`: they write no depth, so grass drawn after them would cover a glass shield or a glow; in
+every lighting), then `ZonePhase::Translucent`: the water first, then the blended and additive draws. Being after the
+copies, a character's blended parts are missing from what the water shows through it.
 
-With `display.depth_prepass` (off by default; the viewer's `--depth-prepass`) the zone's opaque and alpha-tested
+With `display.depth_prepass` (off by default; the Options window's Depth Pre-pass, in either UI pack, switches it
+from the next frame, to compare; the viewer's `--depth-prepass`) the zone's opaque and alpha-tested
 geometry is drawn depth-only first (`ZoneRenderer::draw_depth`, `shaders/zone_depth.frag`), then coloured with the
 depth test equal and no depth write: a pixel covered by several surfaces is shaded once. The alpha test is the colour
 pass's, so an alpha-tested edge covers the same samples in both passes, and `zone.vert`'s position is `invariant`, so
 both passes give a surface the same depth. The pre-pass discards every pixel `zone.frag` discards, the isometric
 camera's cut-away included, or the cut walls would keep their depth and hide what stands behind them. The water stays
-out of the pre-pass (it is drawn blended after `begin_translucent`). The pre-pass covers the current zone's geometry only: the neighbour zones (their ties go by the
-draw order, which an equal test would turn around), the objects, the flora and the characters keep their single pass.
-The setting is read when a zone loads. The pre-pass's shader is optional: without it the zone draws the single pass,
-with a warning in the log.
+out of the pre-pass (it is drawn blended after `begin_translucent`). The pre-pass covers the zone's geometry only: the objects, the flora and the characters keep their single pass.
+A zone builds the pre-pass's two pipelines whether it is on or not, so the switch needs no reload. The pre-pass's
+shader is optional: without it the zone draws the single pass, with a warning in the log.
 
 The scene target holds linear colour. The classic lighting computes in display (sRGB) values as the classic renderer does
 and converts at the end of each shader; the modern lighting computes in linear HDR.
+
+### Smooth classic lighting
+
+The lighting has three levels, low to high (`render::LightingMode`, the Options window's Lighting choices): Classic,
+the original's look; Smooth Classic (`display.lighting = smooth`, `/lighting smooth`, the viewer's `--lighting
+smooth`); and Modern. Smooth Classic keeps the classic lighting's values and changes only where two of them are worked
+out. It is Hailstone's own; Classic is the original's as before. Its maths is in
+`shaders/classic_light.glsl`, which the CPU tests compile too.
+
+- **The region light per pixel.** The original runs the region effects' light (`classic_region_light`: the vertex
+  colour, the ambient, the special ambient and the sun weighed by the vertex alpha, saturated) per vertex and blends it
+  across the triangle. `zone.frag` runs the same formula per pixel from the interpolated colour and normal, then adds
+  the lights.wld term (`v_point`) as before. Outdoors the sun shades by the pixel's own normal (the classic trees'
+  leaves show their sunlit and shaded sides); and where a face's corners saturate, the middle no longer dims between
+  them (Befallen's red-lit walls by about 3 %). A mesh without normals takes no sun, as per vertex.
+- **Soft highlights** (`render::Tonemap::Soft`, Smooth Classic's automatic tone curve). The original's frame buffer
+  clips, and what is drawn past white turns flat: at night in the cities it is the braziers' and torches' flames
+  (North Qeynos and North Freeport, thousands of pixels a view), seldom a wall. Display values to 0.8 stay exactly as
+  they were; above, each channel rolls off towards white (`soft_highlight`: display 1 to about 0.93, 1.5 to 0.99),
+  which keeps colour in a flame's core and cuts the clipped pixels by about 40 %. The cost: whites the original showed
+  at full white are about 7 % dimmer.
+
+The fog was tried per pixel too and left per vertex: at no view tried (Qeynos Hills with a near fog, with and without
+the smoothed ground) did it change more than a few hundred pixels by a few levels.
+
+Nothing is added to a frame but a few instructions per pixel: no pass, texture or buffer. The ZoneRenderer carries the
+switch in `SceneLighting::ambient.w` (`ZoneRenderer::set_classic_smooth`); everything else treats Smooth Classic as
+Classic.
 
 The classic lighting lights the characters with the zone's scene light (`render::classic_actor_light`, mirrored in
 `shaders/actor.frag`): the region shaders' vertex formula, with the zone's baked light where the player stands (the
@@ -159,9 +521,7 @@ format with linear filtering (`DeviceCaps::srgb_mip_blit`) gets the CPU chain. A
 chain, since a 2:1 linear blit of an odd level reads other texels than the CPU's 2x2 box; so does an image with a cut-out,
 as the GPU's own levels would blend the colour key into the edges and bring back the cyan fringe
 `assets::remove_color_key` takes out. What this saves is host memory: the chain and its staging copy are never held for
-those images (the baked terrain tiles, uncompressed A8R8G8B8 DDS, are opaque where they are a zone's base layer). A
-neighbour zone's textures, held to `ZoneRenderer::Options::max_texture_size` (`render::prepare_capped_texture`), always
-get the CPU chain, as only a chain has levels to drop.
+those images (the baked terrain tiles, uncompressed A8R8G8B8 DDS, are opaque where they are a zone's base layer).
 
 A texture shared through the broker ("Shared GPU textures" above) instead gets its colour chain on the CPU
 (`render::prepare_immutable_texture_image`) before it is keyed and exported, since the broker's image is UNORM. Data
@@ -186,10 +546,11 @@ again. The game's file drawn by an opaque material keeps its colour.
 Animated textures (a classic SIMPLESPRITEDEF with more than one frame and a delay, [`docs/formats/wld.md`](Format-WLD) 0x04) show
 frame `(t / delay) mod count`, `render::texture_frame`, on the one clock the zone renderer's effects use (seconds since
 the client started). Every frame is uploaded, in the zone (`ZoneRenderer`) and on the doors and ground objects
-(`ObjectRenderer::set_time`, from `WorldObjects`). The classic flames are this: `FIRE1_SPRITE` is fire1..fire4 at
+(`ObjectRenderer::set_time`, from `WorldObjects`) and on characters and their equipment (`ActorRenderer::set_time`).
+Every frame remains referenced through texture eviction and zone handoff, and shadow alpha tests select the same
+frame as the colour pass. The classic flames are this: `FIRE1_SPRITE` is fire1..fire4 at
 200 ms in every campfire, torch and brazier, whether the zone places it (ecommons' CAMPFIRE) or the server does as a
-door (ecommons' GRATE beside Gaddius, the bazaar's IT78 campfire from gequip.s3d). The characters' items (a torch in
-a hand) still draw their first frame.
+door (ecommons' GRATE beside Gaddius, the bazaar's IT78 campfire from gequip.s3d).
 
 ## Fire
 
@@ -235,8 +596,9 @@ of its own, in its hue (EQG zones such as argath and commonlands have flames and
 place or size, or one more than 1000 units wide or tall (a placement scaled absurdly in a broken zone file), is dropped
 before the merge: its neighbour search would walk billions of grid cells.
 
-Not yet: a torch held in a hand (its flame is a gequip particle cloud, which is not loaded) and particle clouds on
-server doors (never spawned) still show no flame.
+Held torches and equipment-backed server objects keep their authored animated materials or WLD particle clouds.
+These moving clouds are drawn by `ActorEmitters`, rather than replaced by the zone's procedural flame geometry.
+Server doors resolved only from the zone's flattened object meshes still lack per-actor cloud metadata.
 
 ## Particles
 
@@ -280,6 +642,8 @@ fades) or the zone changes. An effect that arrives before its spawn's model has 
 as you zone in) keeps the point each emitter asks for and takes it once the model is drawn, at the spawn's place
 until then; the original's spawn always has its points. EQEmu sends a nimbus only to those in the zone when it is cast: a player zoning in later
 does not see it, on the original client either.
+A timed entry's elapsed time stops at 2^32 − 1 ms and the entry is then dropped (a deliberate change: the original's
+32-bit sum wraps, so an entry whose last stage starts near 2^32 stays for good).
 
 Hailstone's own: a spell that lands with no OP_BeginCast before it also gets the cast stage at its source, when its
 first OP_Action arrives, so an item, weapon or augment proc looks like a cast of the same spell. Stock EQEmu begins
@@ -316,7 +680,11 @@ by 0.7 of its size, 3 to 12 units; a spawn more than 10 units above or below a p
 The reach is Hailstone's Flora Distance (`display.flora_distance`, the Options window's slider, the gamepad pack's
 Grass distance): 400 to 1,200 units, 400 by default. Past 400 units a share of the plants is kept by the square of
 the distance (`render::flora_keep`: a quarter at 800, a ninth at 1,200), the same ones from frame to frame, so the
-far ring costs about what the near circle does. The tiles are filled nearest first, so when a frame reaches
+far ring costs about what the near circle does. How thick the lawn grows is Hailstone's Grass Density
+(`display.grass_density`, the Options window's slider, the gamepad pack's Grass density): 25 to 200 %, 100 by
+default. It scales the blades each of the lawn's three draws gives a patch (`render::lawn_lod_blades`: 49, 16 and 9
+at 100 %, at least one), the blades keeping their width, so less is sparser and cheaper and more thicker and dearer;
+the other plants are not thinned. The tiles are filled nearest first, so when a frame reaches
 `FloraRenderer::kMaxPlants` (262,144) it is far plants that are left out. A plant is 40 bytes to the GPU a frame.
 
 ## Zone flora
@@ -376,15 +744,21 @@ exactly one ground triangle, so the patches meet without gaps or overlaps. A pat
 texel at its centre; its height wanders slowly over the zone between `lawn_height`'s two values (smooth value noise
 on a 48-unit lattice, `assets::lawn_height_noise`), not patch by patch. Where the lawn meets bare ground (a path, a
 road, a texture `+green` turns down) it tapers over three squares (`lawn_edge_factor`: 0.55 of the height beside it),
-so it does not end in a wall along a texture's straight border, and a patch with fewer than three of its eight
+so it does not end in a wall along a texture's straight border, and it frays: a patch there keeps only a share of its
+blades, a draw of its own between a quarter and 85% beside bare ground, all of them three squares in
+(`lawn_edge_cover`, carried to `lawn.vert` in the instance's flags). A patch with fewer than three of its eight
 neighbours grown is dropped (a lone tuft); a tile grows its neighbours' squares within three of its edge to see them,
-then drops them.
+then drops them. Under cover (a platform, a bridge, a roof) a square asks whether it is covered not at its centre but
+at a spot moved off it by smooth noise of two scales, up to three squares either way (`lawn_cover_offset`), on the
+ground's plane there and a little over it, so the bare ground under a straight platform wobbles in and out rather
+than tracing its outline.
 
 The blades are built in `shaders/lawn.vert`, without a texture (`render::FloraRenderer`'s second pipeline): a
 patch's square holds a grid of blades, one jittered in each cell, so the cover is even. A blade is a tapered strip
 of a few pieces ending in a point, standing on the ground across the patch (its slope), curving over as it rises, a
 little taller or shorter, combed: it leans 0.4 to 0.65 of its height the way a slowly turning field over the zone
-points (broad swathes lying together), a little off it, its flat side to the way it leans; leaning
+points (broad swathes lying together), a little off it, its flat side turned a way of its own (so the wide faces do
+not all line up); leaning
 with the scene's wind as gusts roll across the zone (the zone's plants' wind, `SceneLighting::wind`: gentle in fair
 weather, hard in a storm) and fluttering a little, and bent away from the spawns walking through it like the other
 plants. `shaders/lawn.frag` gives it the ground's hue with its brightness held within a band (a pale or dark texel
@@ -406,11 +780,21 @@ widest a third of the way up, and comes to a point. In South Karana, on the AMD 
 costs about 0.4 ms a frame at the default reach.
 
 **Where.** On level ground (45 degrees by default) of a drawn, opaque or cut-out surface: not the invisible collision
-surfaces, nor the translucent water. Not in water, lava or a zone line, nor on the water's surface (the region just
-under the foot). Not where the zone's own drawn terrain lies overhead: a dungeon's ceiling, a roof, a bridge, an
+surfaces, nor the translucent water. Not in water or lava, nor on the water's surface (the region just under the
+foot); in a zone line's region it grows (up to 0.7 it did not, and North Qeynos's line to Qeynos Hills is a box over
+the whole field north of the city, which was left bare). Not where the zone's own drawn terrain lies overhead: a dungeon's ceiling, a roof, a bridge, an
 overhang. The outdoor zones' invisible collision ceiling and cloud layers do not count, and neither do the placed
 objects, so grass grows under the trees. Each plant takes the colour of the ground texel it stands on (the classic
 outdoor vertices carry none).
+
+**Past the zone's edge.** In the modern lighting the land round an outdoor zone (Horizon hills) grows the zone's
+flora too, out to 300 units past the zone's terrain (`render::horizon_lawn_ground`: its ground there, not rock, sand,
+the sea, nor what lies tucked under the zone), so the lawn does not stop in a line where the zone's ground ends; the
+fog past the edge takes it from there. Its triangles are the zone's ground of the land's ground texture, their
+texture coordinates the land's own (`assets::FloraExtraGround`). The land is built after the zone has loaded, so when
+it is ready the zone's flora is set up again with it (`assets::add_zone_flora_ground`, some 25 ms on the frame's
+thread once a zone) and the grass renderer lets go of the tiles it has grown (`FloraRenderer::restart`); only a zone
+whose flora Hailstone's rules grow, not an EQG zone's own.
 
 **When.** The zone keeps the ground triangles that may grow plants, split into pieces of at most a quarter tile, binned
 by 128-unit tile (`assets::ZoneFloraGrower`); the renderer grows the tiles within reach as they come into it, nearest
@@ -420,7 +804,9 @@ Karana would hold some 6.5 million plants at once). Setting a zone up takes some
 mesh is bounded: a triangle with a non-finite vertex or one over 100,000 units out (the zones lie within some 20,000)
 neither grows plants nor covers any, the ground is cut into at most 2 million pieces, and the cover test holds at most
 16 million cell references, a triangle over more than 1,024 of its 64-unit cells (at most 256 such) being tested at
-every point instead. A triangle past those bounds is no cover.
+every point instead. A triangle past those bounds is no cover. The split bounds a piece's area, not its length, so the
+tiles are bounded as well: a piece whose bounds touch more than 1,024 tiles (only a damaged mesh's sliver) grows
+nothing, and the tiles hold at most 16 million piece references in all.
 
 They are looks only: collision, line of sight, the navigation mesh and picking do not see them.
 `tools/florascan GAME_DIR flora ZONE...` lists, per zone, the rules it takes and the plants on each ground texture
@@ -513,6 +899,14 @@ or the windows, and the zone-in clocks (the input script's, the test drivers') s
 the network steps to the zone loaded (half), then over the settle. Each zone-in logs `zone-in: loading screen up N ms
 (...)`.
 
+While the server plugins' consent question waits, the foreground list would hide it too, so the loading screen
+(the zone-in's and the settling's alike) is drawn instead as a window of its own over the viewport, after every other
+window of the frame, and the question's windows (the client's prompt, or the built-in pack's that asked
+`hs.PluginConsent`) are raised above it: the world, its names and the other windows stay hidden beneath it, and it
+takes their mouse presses. During zone settling the windows get the mouse again for that question, unless `/safelock`
+is on; the world gets none either way. Whether the question waits is read once as the frame's UI begins, so the
+answer does not leave a frame without the loading screen; from the next frame the foreground overlay is back.
+
 Measured on a dev server, zone connect to the first frame shown, before and after: poknowledge 2.2
 → 3.0-3.3 s, qeynos2 1.6 → 2.0 s, commonlands (EQG) 4.6 → 4.9 s. Before, the first frames showed spawns undressed
 for up to 3 s in poknowledge, a large EQG object missing for a frame in commonlands and the HUD without the
@@ -587,6 +981,19 @@ how many zone triangles and draw calls the last frame made.
 
 ## Sky
 
+The sky stack (including its blended clouds and additive bodies) and the underwater/haze backdrop test
+equal against the scene's reverse-Z clear depth, 0, without writing depth. This tests the original
+multisampled depth attachment, so a cut-out or geometry edge keeps the sky in every uncovered sample.
+The modern zone viewer draws the stack after the opaque zone and flora, before
+the water colour/depth copy and all translucent draws. The client moves it after the opaque zone
+(including the distant land), but still before the objects: their single call includes
+blended parts. Its object/actor/silhouette order and the grass-after-copy rule stay unchanged, so those
+later opaque draws do not yet save sky shading. Classic lighting keeps the background first because
+the zone draws its opaque and blended parts together. A zone or active neighbour with WLD detail
+layers also keeps the background first: these blend in the opaque group, potentially over a base
+that leaves depth clear. Painted skies keep their internal layer order;
+the model viewer has no sky/backdrop call and is unchanged.
+
 In the modern lighting the plain skies (sky 1 normal, 2 desert, 4 cottony; `SkyRenderer::has_atmosphere`) draw an
 atmosphere instead of their painted dome. `shaders/atmosphere.frag` draws a full-screen triangle at the far plane:
 single Rayleigh and Mie scattering, 16 steps along the view ray and 6 towards the sun, the sun along the lighting's
@@ -648,6 +1055,53 @@ The cloud layer is drawn over it blended. Its clouds are keyed out of its painte
 `render::cloud_light` (the sky's ambient and the sun): white by day, warm at sunrise and sunset, dark by night. The
 procedural cloud patches take the same light, and the sun and moon sprites stay. The other skies (the planes',
 Luclin's, red, grey) keep their painted layers.
+
+### Volumetric clouds
+
+Over the atmosphere (the plain skies in the modern lighting) the clouds are a layer of air 1.5 to 4 km up over a
+round planet, marched along each view ray (`render/cloud_renderer.h`, `shaders/clouds.comp`), in place of the painted
+cloud layer and the `weather.ini` cloud patches. This is Hailstone's own look; the original has only the painted
+clouds. `display.volumetric_clouds` (Options, Volumetric Clouds; off on the Low tier) turns it off, and the viewer
+takes `--no-clouds`. The patches keep moving while they are hidden, so turning the option off shows them in place.
+
+- **Shape** (after Schneider, "The Real-time Volumetric Cloudscapes of Horizon: Zero Dawn", SIGGRAPH 2015): a weather
+  map (30 km across) says where cloud grows and of what type. A height profile keeps flat clouds to the layer's
+  bottom third and lets towering ones fill it. Perlin-Worley noise (7 km across) gives the billows, and finer Worley
+  noise (0.9 km) wears the edges, wispy at the bottom and billowing higher up. The noise is drawn on the GPU when
+  the clouds are first shown (`shaders/cloud_noise.comp`: a 128³ shape, a 32³ detail and a 512² weather map, every
+  one tiling). No noise file ships.
+- **Cover** (`render::cloud_cover`): fair-weather cumulus over the normal sky (0.36 of the map), a few over the desert
+  (0.18), heaped ones over the cottony sky (0.55). A storm (`WeatherLook::storm`) eases every sky to overcast, thicker
+  (2.2 times), flatter and dark at its base, as it gathers and clears (about 36 s in, 75 s out).
+- **Wind** (`render::cloud_wind_step`): the field drifts from the west-south-west at 12 m/s, twice that in a full
+  storm, added up frame by frame (so a storm speeds the clouds up without a jump) and wrapped every 600 km, a whole
+  number of every texture's tiles (a wrap throws the history away once).
+- **Light** (after Hillaire, "Physically Based Sky, Atmosphere and Cloud Rendering in Frostbite", SIGGRAPH 2016):
+  the sun by day and the moon by night (`Daylight::to_light`, `light`, after `apply_storm`), marched six steps
+  towards the light from each sample. The light scattered more than once is approximated by three octaves of a
+  dimmer, deeper-reaching and wider lobe (Wrenninge et al. 2013), so a cloud's shadowed side is not black and its
+  edge towards the sun glows. Ambient comes from the open sky (`Daylight::sky`), less at the cloud's base. Each step
+  adds its light in Hillaire's energy-conserving form, and the march stops once less than 1 % of the sky shows.
+- **Cost:** the clouds are marched at half the scene's size on each side (`render::cloud_extent`). Each frame marches
+  one pixel of every 2x2 block (`render::cloud_update_slot`, in a Bayer order) at 40 steps overhead to 64 near the
+  horizon, each start jittered (interleaved gradient noise). The other three are carried over from the last frame
+  turned to this one's view: the clouds are far enough away that the camera's turn alone moves them on the screen.
+  A freshly marched pixel is blended in at a fifth over what was there, so the jitter averages out over about a
+  second. A pixel whose last place was off the screen is marched at once. The atmosphere reads the image through a
+  3x3 tent filter (four bilinear taps), so the 2x2 blocks do not show at the clouds' edges as the view turns. The history is thrown away (`render::cloud_history_stale`) when
+  the sun or moon jumps more than 0.02 radians, the storm by more than 0.1, or the wind by more than 0.5 km.
+- **Into the sky:** the compute pass runs before the scene begins (`SkyRenderer::prepare`). `shaders/atmosphere.frag`
+  reads its image (binding 2: rgb the clouds' light, a the sky still showing) and puts the clouds in front of the sky,
+  the stars, the sun and the moon. This happens after the storm greys the sky and before the haze at the horizon.
+  Far clouds thin out (exp(-distance / 45 km)), so the atmosphere's own horizon shows under them. The lightning lights
+  the clouds twice as much as the clear air. Without the clouds the atmosphere reads a clear 1x1 image, and the sky is
+  as it was.
+- Measured on an RX 9060 XT (RADV) at 1280x720, in the viewer over Qeynos Hills: about 0.5 ms a frame over the
+  painted clouds (10.6 against 10.1 ms). The viewer's `--pan D` turns the camera D degrees a second, to watch the
+  history carried over as the view turns.
+- Not yet: the clouds cast no shadows on the ground, and the god rays do not see them (a storm already turns the god
+  rays off). With the isometric camera's orthographic view there is no history to carry over, so every pixel is
+  marched each frame.
 
 ## Weather
 
@@ -714,16 +1168,23 @@ intensity; updated every frame, in every zone type, with or without a sky):
   - The ground gets wet over 30 s of rain and dries over 2 minutes: darker, with a Fresnel reflection of the sky,
     most on level surfaces. The doors and ground objects get wet the same way (`shaders/object.frag`); the
     characters get a lighter sheen (`shaders/actor.frag`).
-  - Puddles fill the level ground's low spots over 90 s of rain (slow noise picks them; up to about a quarter of the
-    ground in a long storm) and dry over 4 minutes: the ground under them darker, the sky in them nearly a mirror's.
-    While it rains, drops ring them (`rain_ripples`: jittered cells about a unit across, more drops the harder it
-    rains), the rings fading out where a pixel spans more than a tenth of a unit.
+  - Puddles fill the flat ground's low spots over 90 s of rain (warped noise picks them, a finer one frays their
+    shores; up to about a quarter of the flat ground in a long storm) and dry over 4 minutes. Only flat ground holds
+    water: both the smoothed normal and the triangle's own normal (screen derivatives of the position; the smoothed
+    one reads level at a slope's foot or on a rounded crest) must be within about 11 degrees of level, full puddles
+    within about 6, and ground nearer that limit needs a deeper spot to hold water. At the shore the water is
+    shallow and shows the soaked ground through it; further in, its reflection of the sky takes over by Schlick's
+    Fresnel term (water's 2 %), so it reads dark from above and a mirror at a low angle; a damp, darker rim rings
+    it, and the sun or moon glints in it, shadowed (`puddle_surface`; the cover is `shaders/puddle_cover.glsl`, which
+    `tests/lighting_test.cpp` also compiles as C++). While it rains, drops ring them
+    (`rain_ripples`: jittered cells about a unit across, more drops the harder it rains), the rings fading out where
+    a pixel spans more than a tenth of a unit.
   - Snow lies on level surfaces in noisy drifts, covering over 2 minutes and melting over 5: on the ground and on the
     doors' and objects' roofs and ledges, not on the characters (drifts fixed in the world would slide over them).
   - A cut-out surface of the zone (alpha-tested: leaves, fronds, grates) gets neither puddles nor snow, and a third
     of the wet look: its normals are a crown's or a card's, mostly facing up, and would paint a generated tree's
     crown with the sky's reflection or turn it white.
-  - All of it is in `shaders/weather.glsl` (`weather_surface`), fed `SceneLighting::weather` (`render::set_weather`:
+  - All of it is in `shaders/weather.glsl` (`weather_surface`, and `puddle_surface` on the zone's ground), fed `SceneLighting::weather` (`render::set_weather`:
     wet, snow, the rain falling, the puddles).
   - The look belongs to the zone: entering another zone starts it over, dry and with a clear sky
     (`WeatherLook::update`'s zone id), so a storm's snow, wet ground and sky do not follow the player in.
@@ -746,7 +1207,27 @@ placed object as a plant when it has a masked material and its name, or a materi
 bends, as the square of its height above the plant's foot, up to 4 % of the plant's height, and how much its leaves
 (the masked parts) flutter. `wind_offset` in `shaders/lighting.glsl` leans the plant with the wind, rocks it as gusts
 roll across the zone in the wind's direction, and shivers the leaves. The zone and shadow vertex shaders both apply
-it, so the shadows move with the leaves.
+it, so the shadows move with the leaves. An object that plays its own animation (below) is not given this sway: its
+animation is how it moves.
+
+## Animated zone objects
+
+A placed object whose skeleton plays its own animation ([docs/formats/wld.md](Format-WLD), "Placed-object animation") is drawn
+where the animation has it. `ZoneRenderer::build` draws its still triangles with every placement as any object's,
+and keeps its moving triangles as one instanced model per definition (the instancing of "Model overrides"): each
+vertex names its node in `GpuVertex::point_light.x` (its index among the definition's moving nodes + 1; 0 still;
+point lights reach only regions, so a placed object has no other use for it), and each placement's instance names
+the definition's first motion in `GpuInstance::normal_row[1].w`. A motion is one moving node's matrix: every frame
+`animate_instances` poses each definition once on the zone's animation clock (`set_animation_time`, milliseconds
+since the zone loaded, the clock the collision uses) and writes every motion's rows, now and a frame ago, into the
+frame slot's motion buffer (set 1, binding 4). `zone.vert` and `zone_shadow.vert` put a vertex through its motion
+before its placement, and the motion pass's previous place uses the rows a frame ago, so the temporal upscaler and
+frame generation see the parts move. The upload is a few matrices whatever the number of placements: Emerald Jungle's
+22,174 animated trees draw in fewer calls than their per-placement copies did (0.43 ms against 0.58 ms a frame
+classic, 2.36 against 2.60 modern, `--frames` at the same view). The instances' boxes reach as far as the animation
+takes the parts. The model's vertices carry the first placement's baked light; another placement's instance tints
+them by its own over that one's, channel by channel, so its gradient is the first one's. The point lights' shadow
+cubes (drawn once and kept) and the cover map keep the parts in their first pose.
 
 ## Zone lights
 
@@ -797,9 +1278,15 @@ The zone's lights, the light the player carries and the spells' cast shadows in 
   alpha-tested parts of those within reach and on the face's side over the cache (`render/point_shadow_pass.h`
   takes the object renderer beside the actor renderer). In a town that keeps most slots near doors live: a cube
   copy and a few small draws each a frame.
-- **Reading:** the zone, character and object shaders find a light among the shadowed ones by its position
-  (`point_shadow`): a normal offset growing as the surface turns from the light, then 3 x 3 hardware-filtered
-  comparisons. In the zone a blocked light loses its pool and its MPL share, and the baked vertex colour, which
+- **Reading:** the shaders find a light's shadow without searching (`point_shadow_at` in `shaders/lighting.glsl`).
+  Each scene light carries its entry among the shadowed lights in `color.w` (`render::tag_shadowed_lights`, run by
+  `PointShadows::apply`, matching on position and reach within a tenth of a unit and a hundredth). Each zone light
+  carries a shadow key (`render::point_shadow_keys`: 1 + the first light in the same place, so stacked lights share a
+  cube), which its entry also holds (`slot.z`). Only the current zone's renderer stores keys
+  (`ZoneRenderOptions::light_shadow_keys`). The
+  shadow is looked up only where the light reaches the pixel and faces it, since every term it scales is zero
+  elsewhere. The lookup itself is a normal offset that grows as the surface turns from the light, then the 3 x 3
+  hardware-filtered comparisons in four lookups (see Shadows under Modern lighting). In the zone a blocked light loses its pool and its MPL share, and the baked vertex colour, which
   counts every light with nothing in its way, gives back what the light would have added there
   (`game::point_light_term`'s weight), never below a third of it.
 
@@ -895,6 +1382,11 @@ hole there.
 
 ## EQG surface maps
 
+Held EQG equipment retains its authored normal, specular and environment maps in modern lighting, through the same
+actor surface path as armour. For example, the cleric epic shield's pearl environment map and strength travel with
+its mesh instead of being discarded when the item is loaded. `AddAlpha` actor and object materials retain their
+authored unlit, unfogged state in both lighting modes.
+
 EQG zone materials of the opaque, Alpha and Chroma classes name a tangent-space normal map (`e_TextureNormal0`,
 uncompressed A8R8G8B8 `_n.dds` files) and, by their shader, a specular or reflective term. The classic renderer binds the
 normal map only with bump mapping on, and its multi-pass lights are what it bumps; the
@@ -904,26 +1396,71 @@ modern lighting always uses them (`shaders/zone.frag` `mapped_normal`, `surface_
   comes from the screen derivatives of the position and the texture coordinates; the map's green runs along +v, as in
   Direct3D's (and 3ds Max's) maps. The bumped normal feeds the whole modern light: the sun and its shadow, the sky
   hemisphere, the zone's and the dynamic lights.
-- **Specular** (shaders whose name holds `CBS`, `SB`, `GB` or `Full`): a Blinn-Phong highlight of the sun at
-  `e_fShininess0` (40 when unset), as strong as `e_fGloss0` (0.2), in the vertex's share of the open sky.
+- **Specular** (shaders whose name holds `CBS`, `SB`, `GB` or `Full`, and the packed `CBGG1` class when its map
+  loads): a Blinn-Phong highlight of the sun at `e_fShininess0` (40 when unset), as strong as `e_fGloss0` (0.2), in
+  the vertex's share of the open sky.
 - **Reflection** (`CE1`, `CBSGE1` with `e_fEnvMapStrength0` > 0, read doubled): the sky
   (`sky_reflection`) in place of the material's environment map, weighted by Fresnel.
 
-The classic lighting draws them as before (the diffuse texture by the lit colour).
+The `CBGG1` / `CBSG1` classes use a packed surface map, with environment reflection added by `CBSGE1`.
+The player's compiled `SkinMeshCBSG1` and `SkinMeshCBSGE1` shaders confirm RG as the tangent normal's direction,
+with Z fixed at 0.9 before normalization, B added to ambient illumination, and A replacing `e_fGloss0` for the
+specular term. The actor and zone renderers use those channels separately. The diffuse colour times the glow mask
+is added after the weather, independent of baked light, sky share and shadows; modern lighting gives it the same
+HDR headroom as additive particles (`render::kParticleGlow`, 2.5), while classic uses intensity 1. A missing surface
+map supplies no packed normal, glow or gloss. The native `CB1` and `CBS1` shaders retain full RGB normals, even when
+an item shares one map across packed and ordinary materials.
 
-Hero's Forge attachments carry their own EQG surface properties into the actor renderer, including supplied layer
-overrides. Their native normal maps use the full RGB tangent vector and the same +v convention as EQG zones;
+The legacy `CBGGE1`, `CBE1` and `CBSE1` names select the same native render class as `CBSGE1`, so they retain the
+same packed illumination and environment path. The original name is preserved in the material metadata.
+
+Equipment environment maps may be cubemaps or ordinary 2D sphere maps. Both become octahedral textures for the
+actor renderer. Sphere-map coordinates follow the native `SkinMeshCBSGE1` vertex shader: reflect the surface-to-eye
+direction, project its X/Z axes around the +Y pole, then scale into texture coordinates. The cleric epic shield's
+pearl map is a 2D sphere map. A malformed cubemap is rejected without treating its first face as a sphere map.
+
+Held MPL materials retain their separately scaled coverage texture and modulate diffuse RGB component by component
+(`saturate(2 * diffuse * coverage)`), while their material's alpha remains separate. WaterFall materials scroll
+colour and alpha independently. Lava materials retain both scrolling diffuse layers and the shared normal map
+sampled at both coordinates; the primary alpha blends its lit colour against the bump-lit secondary. Lava2 is drawn
+as Lava, as the zone draws it (its own formula is not settled, [docs/unknowns.md](Known-Gaps)), and a lava material keeps its
+second layer over an MPL coverage map, the two sharing one slot (`render::actor_lava_surface`,
+`actor_takes_coverage`). In the classic lighting the native surface map is read only for a glowing part. These actor
+effects use the display clock, wrapped at 100 seconds as the native preshader does. Hailstone's world light,
+shadows and colour space still determine the final lighting. A missing optional coverage texture keeps the
+material's diffuse colour.
+
+The crystal's beam and radial rays in Forgotten Halls are additive model triangles. In modern lighting every EQG
+`AddAlpha` zone surface, in every EQG zone, is multiplied by the same 2.5 for bloom; classic keeps their texture-direct
+additive intensity. The full-bright view (`--lighting none`, `VertexLighting::None`) skips the gain: the zone renderer clears its bit there,
+since the shader sees every surface unlit in that view and `AddAlpha` surfaces always are. Opaque EQG materials and
+WLD additive materials are not brightened by this rule. The zone's geode particle fixtures supply the floating motes,
+not the rays.
+
+Apart from that packed glow mask, classic lighting keeps its diffuse-by-lit-colour surface path.
+
+Hero's Forge and held attachments carry their own EQG surface properties into the actor renderer, including supplied layer
+overrides. Native maps use the RGB or packed tangent interpretation selected by their material class, with the same +v convention as EQG zones;
 texture-pack normals keep their separate BC5 RG interpretation and remain the fallback when a native map is absent.
-Armor reflection uses the material's environment DDS cube, converted with the existing cube-to-octahedral loader;
-an absent or invalid cube supplies no reflection. The base shader's known specular/reflective classes select the
+Reflection uses the material's environment DDS, converted from its cube or sphere representation;
+an absent or invalid map supplies no reflection. The base shader's known specular/reflective classes select the
 effect, and a layer's parameters do not invent a new shader class. Native surface records share the actor's lighting
 buffer, with one bounded table per frame shared by instances of a mesh. Push constants remain 128 bytes and no
-descriptor bindings are added. Ordinary WLD, Luclin, held-item and EQG NPC materials retain their existing path.
+descriptor bindings are added. Ordinary WLD and Luclin surfaces keep their diffuse path, animated texture frames
+and attached WLD clouds.
 
 Alpha-tested materials (trees, grass, fences, Chroma/Masked) draw in the opaque pass with alpha-to-coverage when the
 scene is multisampled: the pipelines set `shaders/coverage.glsl`'s `kAlphaToCoverage`, and the alpha test becomes a
 ramp about one pixel wide around the reference, capped at 0.05 of alpha so far minified textures do not leave
 specks against the sky.
+
+The zone colour and depth shaders turn that ramp into a sample mask and intersect it with the LOD fade's mask.
+Their pipelines leave fixed-function alpha-to-coverage off: combining it with shader sample-mask output and
+fragment discard made terrain and buildings disappear on Radeon RX 9070 XT. Both passes use the same pixel noise
+and coverage helper, so cut-out edges keep the same samples when the depth pre-pass is enabled. Actor and object
+world pipelines continue to use hardware alpha-to-coverage. Item previews compile a separate actor shader using
+the shared explicit coverage mask and alpha 1 on accepted samples; this avoids squaring coverage when the
+transparent preview is resolved and unpremultiplied for ImGui. The world shader contains no sample-mask output.
 
 ## Modern lighting
 
@@ -942,6 +1479,12 @@ specks against the sky.
   term) add in display values and are converted after the sum, so interiors keep their builders' brightness; the
   vertex alpha (the share of sky light the classic region shader gives the vertex) weighs the hemisphere ambient
   and the sun.
+  Binary EQG terrain also takes its mesh's `.lit` sidecar, including that alpha. Previously only object placements'
+  sidecars were read, leaving older TER meshes opaque white: their authored indoor light was lost and they admitted
+  the full sun wherever its shadow map allowed.
+  This is an asset-loading correction in both lighting modes, with no change to the daylight or shadow formulas.
+  Older outdoor EQG zones with terrain sidecars also regain their authored lighting; zones without those sidecars
+  keep their existing terrain colours.
 - **Night and the baked colour**: the vertex colour already holds the builders' ambient, sun and lamps, so left whole
   it lights every surface evenly at any hour (the classic renderer does that). The modern light splits it per pixel: its
   lamps' part is what the zone's lights give the pixel as `game::point_light_term` weighs them (less what their
@@ -971,6 +1514,15 @@ specks against the sky.
 - **Uncoloured meshes**: a zone mesh whose vertices are all the loader's opaque white (an EQG placement without
   lighting data) takes no baked light in the modern lighting: it is lit by the sky, the sun and the lights, as the
   doors are; its white had added a full display white, glaring beside the ground.
+- **Indoor follow-up**: restoring EQG terrain lighting is the first correction identified by the Forgotten Halls
+  comparison. Fixed-camera offline captures confirm that restoring the terrain file removes the broad sunlit bands
+  and restores localized lamp pools, but the hall becomes darker overall. The crystal and statues also use packed
+  `CBGG1` maps (EQG surface maps): correct channel decoding restores their outward normals and the crystal's authored
+  glow; the beam and radial rays use the additive model pass. The indoor baked-light balance still needs visual tuning.
+  An outdoor `qeynos2` control is unchanged; shade in the older EQG `draniksscar` becomes darker with its terrain
+  sidecar restored. The loader correction needs that broader visual review before it is a finished lighting pass.
+  A reference player's carried light and vision can brighten the floor as well;
+  a comparison needs the same position, hour, lighting options and player-light state before changing those formulas.
 - **Spell light** (`game::particle_lights`): the glowing spell effects light what is round them, up to 8 lights of
   the 32. An emitter glows when it is additive, unless its texture is smoke, dust, rock, cloud, water or darkness.
   An alpha-blended one glows when its texture is fire or energy (flame, fire, flare, explosion, electric, spark,
@@ -978,6 +1530,8 @@ specks against the sky.
   and size, so sparks under 3 units count less than a sheet of flame. Its colour is their tint times its texture's
   average colour (`ParticleRenderer::texture_color`). Its strength follows how much of the effect is alive, and it
   reaches 40 to 100 units as the particles spread. Emitters within 12 units merge.
+  Actor effects use the same modern light calculation, with up to four EDD lights and four WLD cloud lights before
+  the shared scene budget is selected. These lights follow the posed model or item and obey `/dynamiclights`.
 
 - **Shadows** (`render/shadows.h`, `render/vk_context.h`): four cascades out to 1200 units (mostly logarithmic
   splits), each an orthographic view of its slice's bounding sphere snapped to whole texels; a depth array image
@@ -986,7 +1540,9 @@ specks against the sky.
   the scene) and `ObjectRenderer::draw_shadow` (the doors and ground objects `prepare` placed, opaque and
   alpha-tested parts, no culling; `shaders/object_shadow.*`);
   sampled with a 1.5-texel normal offset and 3 x 3 hardware-filtered comparisons, fading out over the last 15 %. The
-  sun term of the zone, character and object shaders is multiplied by it.
+  sun term of the zone, character and object shaders is multiplied by it. The nine comparisons are taken as four
+  bilinear lookups with the same texel weights (`shaders/shadow_filter.glsl`, after Castaño 2013). The light cubes use
+  the same filter. `tests/lighting_test.cpp` checks it against the nine on a model of the hardware's filter.
 
 - **Ambient occlusion** (`shaders/ao.frag`, `shaders/ao_kernel.glsl`, `render/vk_context.h` AoView): after McGuire et al.'s scalable AO, on
   the resolved depth: view positions rebuilt from the reverse-Z projection terms, the normal from the nearer
@@ -1000,15 +1556,35 @@ specks against the sky.
   over a face seen up close. Contact shading within arm's reach of the camera is lost with them. The samples' shade is scaled by AoView's intensity 12 over the 12 samples: the
   bounded kernel weighs a mid-range sample less than the old one (whose weight grew as 1/|v|, which blotched the
   near ones black), and 12 keeps a contact corner's shade near the old depth (tests/lighting_test.cpp). The post pass averages the 4 x 4 block weighted by depth and darkens the scene
-  by it (strength 0.85) before the exposure. Applied to everything, not to the ambient alone (there is no depth
-  prepass), so it is kept to contact shadows.
+  by it (strength 0.85) before the exposure. It darkens the rendered scene colour, including every lighting term,
+  so it is kept to contact shadows.
 
-- **View distance and haze** (`render::modern_view`, `set_haze_linear`, `apply_haze` in `shaders/lighting.glsl`): the far
-  plane is the classic far plane x `display.view_distance` (not under water, in lava or thick-fog regions, which keep the
-  classic one), and the fog distances move with it, so characters are drawn out to it. Instead of the exp2 fog wall,
-  a haze with optical depth 3.5 (d / far)^2, thinner above the camera (scale 600 units), towards the zone's fog
-  colour with a glow around the sun; the sky blends into it within about 7 degrees of the horizon. The post pass
-  blurs up to 1.75 pixels from a quarter of the way out to the far plane. Mouse picking keeps the classic yon.
+  Hidden zero-height lawn blades stay collapsed at their root with finite current and previous motion positions
+  (`shaders/lawn.vert`, `blade_at`); before, their rise divided 0 by 0 and sent NaN to the depth AO reads. Grass
+  keeps writing depth; AO, distance blur and shafts use the final depth. With MSAA and AO active, a global memory
+  barrier from colour-output writes to fragment sampled reads also follows the final depth image transition
+  (`VkContext::begin_overlay`). It repeats that transition's own scopes, so by the Vulkan spec it does nothing; it
+  is an unconfirmed workaround kept because the grass AO flicker on Radeon RX 9070 XT was reported gone with the
+  change that brought both. See [World rendering](Known-Gaps#world-rendering) for what would settle it.
+
+- **View distance and haze** (`render::modern_view`, `render::zone_haze_length`, `set_haze_linear`, `apply_haze` in
+  `shaders/lighting.glsl`): the far plane is the classic far plane x `display.view_distance` (not where the sky flag is
+  off: a zone without a sky, under water, in lava or a thick-fog region, which keep the classic one), and the fog
+  distances move with it, so characters are drawn out to it. Instead of the exp2 fog wall, a haze with optical depth
+  3.5 (d / length)^2, thinner above the camera (scale 600 units), towards the zone's fog colour with a glow around
+  the sun; the sky blends into it within about 7 degrees of the horizon. The post pass blurs up to 1.75 pixels from a
+  quarter of the way out to the far plane. Mouse picking keeps the classic yon.
+  - **As thick as the zone's fog**: the haze's length is set so that it is half clear where the original's fog,
+    exp(-(10 density (d - start) / (end - start))^2), is: at start + sqrt(ln 2) (end - start) / (10 density), the
+    length sqrt(3.5 / ln 2) times that. It is never longer than the far plane; with the fog off (no density), it is the
+    far plane, or the fog's end where the view is not drawn further. So a zone keeps the murk its builders gave it, and
+    the longer view only lets what lies past the original's far plane fade into the haze instead of being cut off.
+    Density 0.1 (innothule, nektulos version 0, the commons) is a light fog, a third clear at its end; 0.33 (most
+    zones, nektulos version 1) a thick one, nearly opaque by about 60 % of the way. Before, the haze ran over the
+    whole extended distance (nektulos version 1, served from Rain of Fear on, showed no fog at all, half clear at
+    1670 units against the original's 390), and where the view was not extended its length was the fog's end
+    whatever the density (innothule's light fog about 3.5 times as thick, the dark swamp near the camera washed into
+    the fog's bright colour).
   - **The glow** is the sunlight the haze scatters, so it is no brighter than the haze's own colour allows
     (`render::haze_glow`): full in a day's fog (linear luminance 0.05 and up), less in a darker one. The fog
     colour darkens by the classic hour tables, which lag this sun: at 5:50 nektulos's fog is 19/14/10 while the sun
@@ -1051,145 +1627,19 @@ does not move) and a saturation after it. Subtle by design:
 `display.color_grade` (the modern Options window's Lighting section, Colour Grade) turns it off; the viewer takes
 `--no-grade`. The classic lighting is never graded.
 
-## Neighbour zones
-
-In the modern lighting the zone past an outdoor zone line is drawn in the distance, so East Commonlands looks onto
-Freeport's walls instead of ending in haze. It is scenery only: nothing collides with it, no spawns stand in it, and
-zoning and what the server sees are unchanged. The classic client drew nothing past its zone's own geometry (its zones end
-in filler: the ground, hills and walls their builders put past each line, often a stand-in for the neighbour).
-`game/neighbour_zones.h` holds the arithmetic, `app/neighbour_zones.h` the loading and drawing.
-
-The two zones were never built to meet: their ground disagrees in height and texture where they overlap, and their
-filler stands in each other's way. So next to this zone the neighbour's own terrain is not drawn: the land round the
-current zone (below, "Horizon hills") is the ground past its edge, shaped like the neighbour's, easing onto it across a
-band. Further in, the neighbour's own terrain is drawn (its roads, its textures, its hills) with the land sunk under
-it, and its walls, buildings and trees stand on whichever ground is drawn, so there is one continuous ground from the
-current zone's filler out to the neighbour.
-
-- **The lines**: the zone-line regions of the zone's BSP (`assets::ZoneRegions::leaf_cells`: each leaf's convex cell,
-  its split planes cut from the zone's box) grouped by where they lead: an absolute tag's zone, or a reference tag's
-  zone point from OP_SendZonepoints. Each group's seam faces the zone edge it is nearest (+-x or +-y: zones are not
-  rotated; a line box at least twice as long across as it is thick faces along its thin axis, as a tunnel mouth near
-  a zone's corner does); its face is the cells' inner side, where the player crosses.
-- **The offset** (neighbour coordinates + offset = this zone's): first from the targets, per axis 0 where a target
-  keeps the coordinate (999999), else the median over the targets of the face (travel axis) or the lines' middle (side
-  axis) minus the arrival. Once the neighbour is loaded, its own zone line back (its zone-line cells near the arrival,
-  behind it) lines the two faces and middles up when they agree with the first estimate within 120 units, and z
-  matches the ground just either side of the seam at nine points across it: of the floors each side finds there,
-  the difference the most points agree on within 16 units (ties: the one nearest the first estimate, whose z is only
-  the arrival's spawn height), from at least half the points with two and a third of them agreeing. The floors are
-  the ground as seen (`CollisionMesh::ground_below`: upward-facing, drawn surfaces; not a tunnel roof's underside nor
-  an invisible plane). ecommons -> freportw: (2.3, -2399.4, -26.5); freportw -> ecommons: (0, 2399.4, 26.5); qeynos2
-  -> qeytoqrg: (1750.3, 0, 7.8); nro -> oasis: (-4434.7, -36.7, 0.5) (the nearest-estimate pair took North Ro's
-  invisible plane at -111 under its shore and drew Oasis 122 units low). Every step goes to the log.
-- **Which lines**: the zone has a sky and an outdoor time type (1, 2, 5); the line has open sky over at least half of
-  the seam's points (no drawn surface within 400 units over the ground, `CollisionMesh::roof_above`: not a tunnel,
-  like the one between East Commonlands and North Ro, or a cave mouth; an invisible lid, as over qeynos2's line to
-  the Hills, is no roof); the neighbour's files are in the asset folder; its targets agree within 150 units
-  (Freeport's inner city lines do not); and, once loaded, it has a line back, with open sky just past the seam and
-  inside that line back, tested as the zone's own line is, so both sides of a pair agree. Doors and teleports have no
-  zone-line region and never count. An indoor zone draws none.
-- **The cut**: the neighbour is moved into place on the CPU and cut at the plane through the seam's face, keeping what
-  lies past it (triangles across it split along it, `ZoneRenderOptions::keep`), so its own filler towards this zone
-  goes.
-- **Its ground** (`render::HorizonSource`): the highest visible ground (`CollisionMesh::ground_below`) of the
-  neighbour's terrain alone (a collision mesh built without its placed objects: trees and houses are not its ground)
-  on 64-unit squares over its box past the seam, at most 8000 units past this zone's box, the median of four samples a
-  square, moved by the offset; the highest of the four is kept too (`HorizonSource::top`, `render::source_top`). It is
-  "opened" (the lowest within one square, then the highest of those lows), so a wall or a crest narrower than about
-  200 units goes from it and the land does not rise in a ramp against a wall; wider, it follows the terrain. Past its
-  ground its cover fades from 1 to 0 over 1200 units, and on it `inner` says how far in from its edge a point lies
-  (before the seam, and its void past its own boundary walls).
-- **The land over it** (`render::horizon_mesh`): past this zone's edge the land eases from the edge's height to the
-  neighbour's ground across a band three times their difference wide (200 to 800 units), is the neighbour's ground
-  beyond, and goes back into the zone's own hills as the cover fades. A square of the land belongs to the neighbour
-  whose cover is the greatest at its corners. The neighbour draws its squares (`ZoneRenderOptions::land`,
-  `render::LandPatch`; the land's own lines and heights, so they meet this zone's land vertex for vertex), and this
-  zone hides its ground and rock triangles there (`ZoneRenderer::set_distant_hidden`, by `HorizonField::mesh_square`);
-  its sea stays. In the neighbour's squares, past the band and at least 128 units in from the neighbour's edge (all of
-  it by 512), the land sinks 40 units under its ground (`render::horizon_point`, `HorizonMesh::settled`), so its own
-  terrain is drawn there over the land.
-- **Two grounds fading into each other**: each of the neighbour's squares is drawn twice, with the neighbour's own
-  most used plain ground (or rock) material and with this zone's land material (its texture's file read from this
-  zone's archive when the zone is entered, `LandPatch::files`). A vertex's weight is the neighbour's cover times how far
-  across the band it lies; a pixel shows the neighbour's material where world-space value noise (patches of 48, 12 and
-  3 units) lies under the weight, else this zone's (`coverage.glsl` `land_blend_discard`, zone.frag and
-  zone_depth.frag), so the zone's grass gives way to the neighbour's in ragged clumps across the band and holds still
-  as the camera moves.
-- **What of the neighbour stays** (`game::split_off_land`, `game::LandMask` on 64-unit cells, each triangle cut
-  along them and each piece judged by its middle), by what it is (`ZoneRenderOptions::Part`: its terrain, the vertices
-  of its own meshes; a water or lava surface; a placed object):
-  - its terrain stays where the land has sunk at least 30 % of the way under it (12 units), and goes elsewhere: in the
-    band and over this zone's own terrain the land or this zone is the ground, and a slope or ridge of the
-    neighbour's crossing it there showed as shards and long brown strips (North Karana's lake towards East Karana);
-    by its edge its own filler goes. There what of it stands more than 24 units clear of its own (opened) ground, a
-    wall, a tower, a wall's top (Qeynos's walls are qeynos2's terrain), is kept as a placed object is, where
-    something may stand: narrower than the opened ground, it is not a slope the land would cross. Where its terrain stops it must stop where it meets the land,
-    or the cut leaves a fin in the air (a bank narrower than its opened ground): from where it is not drawn, a cell
-    whose highest ground (`source_top`) stands more than 24 units over the ground drawn there goes too, and so on, at
-    most six cells on (`game::spread_terrain_cut`); there its part of the land comes back up from under it;
-  - its water goes over this zone's own terrain or water (both zones' lakes doubled where they overlap), and where
-    nothing may stand;
-  - a placed object's piece facing up within 24 units of its measured ground is ground, and goes; and what stands in
-    a cell goes where the ground under it would leave it floating: where the land there (over this zone's own
-    terrain: that terrain, sampled past the seam on a 24-unit grid as before) lies more than 24 units under the
-    neighbour's ground, which happens in the band. A wall crossing such a cell is cut along its edge.
-
-  It is drawn after this zone with a strict depth test and a depth bias pushing it back
-  (`ZoneRenderOptions::behind`), so where it meets this zone's surfaces they win. Without the land (a zone with too
-  little level ground, or no plain ground material) it falls back to the earlier cut: its ground goes only where this
-  zone's doubles it within 24 units (`game::split_off_ground`).
-- **Seeing what comes from where**: `display.neighbour_tint` in `hailstone.ini` (the viewer's `--neighbour-tint`)
-  tints the neighbours' own geometry magenta and, in their parts of the land, the pixels showing their own ground
-  green (`ZoneRenderer::set_debug_tint`); the land showing this zone's ground and this zone itself keep their colours.
-  It is how a strip or a fin past a zone line is told apart: magenta is the neighbour's, the rest the land's or this
-  zone's.
-- **The cache**: its ground is written to `cache/horizon/<server>/<zone>/<neighbour>.bin` ([docs/layout.md](Folder-Layout)) with the
-  offset and both zones' file sizes; a zone's land is built with the cached ground of all its neighbours that still
-  match the asset folder, and a neighbour's load uses its cached ground when the offset found now is within a unit of
-  the cached one, else measures it again. Every qualifying neighbour is measured, drawn or not: when there is nothing
-  to load, the nearest whose ground is not known is loaded on the same thread just to measure it (about as long as a
-  load without the upload). One measured only this visit shapes the land from the next zone-in.
-- **Loading**: once the zone is entered and the zone points are in, the nearest qualifying neighbour whose line is
-  within the view distance plus 1500 units loads on a background thread at a lower priority (`ZoneRenderer::prepare`:
-  the geometry, chunks and decoded textures with their mip chains, capped at 128 texels across; no detail passes,
-  material maps or multi-pass lights); the frame uploads it when ready. Before the load starts, this zone's ground
-  past the seam (the grid of `game::split_off_ground`) is sampled on the frame's thread, about 1 ms of rows a frame
-  (`game::GroundSampler`), since the loader must not touch this zone. At most two are loaded; one is no longer drawn
-  when the camera is 3500 units past the view distance from its line, and is freed when another needs its room, on
-  zoning or with the setting off (freeing one waits for the GPU, which would hitch a frame of play). A load
-  cut off by zoning or quitting stops at its next step (after reading the zone, after its collision mesh, and
-  between `prepare`'s meshes and materials, `ZoneRenderOptions::cancelled`), so the wait for its thread is short;
-  reading the zone's files is not broken off. It is fogged by this zone's haze, as it is drawn with this zone's
-  lighting; the sun's shadows do not reach it. A neighbour always draws its part of the land, whether the land round
-  the zone is shown or not (Options, Horizon Hills): it is its ground.
-- **Cost** (ecommons by the Freeport line, two neighbours loaded, before the land stood in for their ground):
-  freportw 81,244 triangles and 28 MB, nektulos 40,043 and 9 MB; about 300 ms on the loader, 20 to 45 ms of upload on
-  the frame's thread; 72k triangles in 241 calls a frame, 0.09 ms of CPU, about 0.5 ms a frame on the GPU (7.0 -> 7.5
-  ms). With the land (qeytoqrg, its two drawn neighbours, no texture pack, the viewer at 1280 x 720): qey2hh1 33 -> 38
-  MB (its part of the land, 13,237 squares drawn twice, 52,948 triangles), qeynos2 unchanged at 24 MB; on the loader
-  about 300 and 200 ms as before from the cache, and measuring a neighbour's ground the first time adds about as much
-  again; the frame time 5.19 -> 5.30 ms looking out over Western Karana. The cache files are 23 KB (qeynos2) and 136 KB
-  (qey2hh1).
-- **Not yet**: a wall cut where the land under it is too low shows its hollow inside along the cut (now out in the
-  band rather than at the seam); where the neighbour's terrain stops at the band, a step of up to 12 units down to the
-  land can show; the neighbour's water is drawn over the land where the land replaces its lake bed (in the band); where two neighbours' ground overlaps (past a zone's corner) and only one was
-  known when the other loaded, both may draw the squares between them until the next zone-in; the neighbour's own sky,
-  fog and water colour are this zone's; a zone with a short view (freportw's 450) hides its neighbours in the haze; the
-  classic zone-line quirks for North Ro and East Freeport (`game::resolve_teleport_index`'s 1044) are not applied to
-  the offset; the neighbours' neighbours are not measured (their offsets would need their zone points, which only the
-  server of the zone one is in sends).
-
 ## Horizon hills
 
 In the modern lighting, outdoors, land stands round the zone past its edges, out to about the modern view's reach, so
-the world does not end in a blank haze (Hailstone's own; the classic client drew nothing past a zone's geometry). It is
+the world does not end in a blank haze (not round a zone floating in the sky: Sky zones, below) (Hailstone's own; the classic client drew nothing past a zone's geometry). It is
 real geometry: a mesh built while `ZoneRenderer::prepare` builds the zone (`render::horizon_mesh`, `render/horizon.h`)
 and drawn with the zone's own materials through `zone.frag`, so it takes the zone's textures (a texture pack's photo
 materials and normal maps too), its light, the sun and the haze exactly as the zone's ground does, and the depth test
-puts it behind anything nearer. Scenery only: nothing collides with it.
+puts it behind anything nearer. Scenery only: nothing collides with it. It is made from the current zone alone:
+the zones past its zone lines are not drawn and do not shape it (up to 0.7 the neighbour zones were drawn past their
+lines, then copies of the zones visited on the server; at the zone lines they showed walls, filler and seams that no
+general rule fixed across the game's zones, and they were removed).
 
-- **What the zone says** (`render::horizon_land`; not for a neighbour): the terrain's opaque triangles, and its water
+- **What the zone says** (`render::horizon_land`): the terrain's opaque triangles, and its water
   and lava surfaces. The level ones (the normal's z at least 0.8, either way up) give the level ground's extent (2 % of
   its area cut each side), its median height (the land's base) and its spread from the 10th to the 90th percentile,
   40 to 1200 units (the relief, which makes rugged zones' land taller). A zone with less than 250,000 square units of
@@ -1198,41 +1648,160 @@ puts it behind anything nearer. Scenery only: nothing collides with it.
   64 units across. Terrain anywhere in a square covers it, with its lowest and highest point; a water surface marks it
   wet. Each empty square takes, from the nearest covered square, its distance and the zone's edge there: the highest
   terrain (a wall's top, the open ground at a zone line) or, where the water reaches the edge, the water's surface;
-  smoothed over a few squares.
+  smoothed over a few squares. Whether the edge is a shore there: water straight in from the edge within 192 units,
+  behind a quay, averaged over 1024 units of edge, so a river's mouth is no shore.
 - **The land**: a grid of vertices over the zone's squares and 2500 units past them (64 units apart, more for a zone
   wider than 256 squares with that), then wider by 12 % a step out to 10000 units past the zone's squares. Vertices in a covered square are tucked 40 units under its lowest terrain, and in
-  the empty square beside one 5 units under the lowest beside it (a wall's foot), so the land meets the zone's edge
+  the empty square beside one 5 units under the lowest terrain beside it (a wall's foot; 40 under the zone's water
+  where only water is beside it), so the land meets the zone's edge
   without a gap and stays under its ground; the squares under the zone are drawn too (they show only through the back
   of its walls, which have only their inner faces). Past the edge the land starts at the edge's height and turns over
-  1200 units into rolling hills (value noise, 200 to 650 units high with the relief) and, from 800 to 5000 units out,
-  ridged mountains (900 to 2250 units), all seeded by the zone's short name (`render::horizon_seed`), so it is the same
-  every visit. A pocket the zone's terrain closes round (a gap between its walls, a hole in it) is a flat lid just under
-  its rim. Where the edge is water, the sea: its floor falls to 250 units under the zone's water level (the median of
-  its water surfaces) within 800 units, with coasts and islands rising from 2500 units out, and its surface is drawn
-  at the water level with the zone's own water material.
+  2500 units into rolling hills (200 to 650 units high with the relief, growing from 300 to 3000 units out) and, from
+  2500 to 8000 units out, ridged mountains (900 to 2250 units, up to half again where a broad mass lifts them), so it
+  rises gently by the zone and the steep ground stands far off, behind the fog past the edge (up to 0.7 the hills were
+  full height 800 units out and the mountains rose from there to 5000, steep right at the zone line), all seeded by the zone's short name
+  (`render::horizon_seed`), so it is the same every visit. The hills are warped noise, their lines bending and
+  branching (the coordinates pushed up to 900 units by a noise of their own before the hills and ridges are taken),
+  not a value noise's grid of blobs, as up to 0.7. A pocket the zone's terrain closes round (a gap between its walls,
+  a hole in it) is a flat lid just under its rim. Where the edge is a shore, the sea: its floor falls to 250 units
+  under the zone's water level (the median of its water surfaces) within 800 units and stays there out to the land's
+  reach, open sea with no coast (nothing says where the next coast is: [docs/unknowns.md](Known-Gaps); up to 0.7 coasts and islands
+  rose from it 2500 units out); where a shore ends the coast wanders in headlands, bays and the odd island (the shore's
+  share pushed by a noise 700 units across) rather than following the edge's blur. Its surface is drawn at the water
+  level with the zone's own water material, from the zone's own water's edge, over every square of the land the sea
+  reaches at a corner, so the coast runs where the land rises through the water and not along the 64-unit squares (up
+  to 0.7 a square was water only when all four corners were sea, which drew the coast as steps); not over the zone's
+  own terrain or water, nor a square whose corners' seas stand at different levels.
+- **Its wear** (`render::horizon_terrain`, Hailstone's own): the hills are worn by water and slumping, so they read as
+  ranges with valleys from afar. A grid over the land (64-unit nodes, at most 512 a side) takes the land's heights;
+  as many drops of water as it has nodes run downhill on it (Hans Theobald Beyer's particle erosion, "Implementation
+  of a method for hydraulic erosion", 2015: inertia 0.08, at most 48 nodes each, taking ground up where they speed
+  and dropping it where they slow), then six passes of slumping move ground off slopes steeper than it holds. Each
+  node is worn only as far as it is free: not at all on the zone's squares or by its edge or under the sea, all of
+  it 1500 units past the zone's edge; and at most 384 units down and 192
+  up. What is worn is added to the land's heights (`HorizonTerrain::delta`), and where the most water ran (`wet`) the
+  woods gather and the ground is darker. It is the same for the same ground: the drops come from a generator seeded by
+  the zone, the rows of its first pass are shared out among up to eight threads, and its layers are kept to an eighth
+  of a unit and a 255th. **Cached** per zone and server (`cache/terrain/<server>/<zone>.bin`,
+  `render::write_horizon_terrain`, [docs/layout.md](Folder-Layout)), keyed by what it was worn from (`horizon_terrain_key`: the
+  zone's grid and heights, the generator's version, 2 since the neighbours no longer shape it), so a change to any of
+  them wears it again. Wearing takes 182 to 236 ms of the zone's build (Qeynos Hills, Butcherblock, North and
+  South Karana, 400 to 513 nodes a side), read from the cache 1 to 2 ms; a file is 0.5 to 0.7 MB.
+  Under the sea the land is darker with the depth, to 0.3 of its light 150 units down (the water map that darkens a
+  zone's own sea floor leaves the land out).
 - **The look**: the zone's plain material (no shader effect of its own, no scrolling) that covers the most level
-  ground draws the land, the one on the most slopes (at most 0.8 up, and the mountains' upper half) its rock, and the
-  most used water material the sea, each mapped flat with its own texture scale (the zone's UV area over area) and
-  wound as the zone winds its own. Its vertex colour is the level ground's median baked light, darker in woods-like
+  ground draws the land, the one on the most slopes its rock, and the most used water material the sea. The ground
+  and the rock are counted by the edge of the zone's box (within 400 units, or 12% of the box across), where the land
+  meets the zone, when anything plain lies there, else over the whole zone; level ground under water (a water surface
+  over it, or the point just over it in a water region) is not counted, nor a slope standing more than 40 units over
+  the lowest surface of its 16-unit square (a roof, an overhang), nor for the rock or the sand a texture named as
+  building material (roof, brick, wall, tile, floor, plank, wood, shingle). Counted over the whole zone, Freeport
+  East's harbour floor drew its land teal, North Ro's its sea bed, and North Qeynos's roofs its peaks pink. Each is each mapped
+  with its own texture scale (the zone's UV area over area) and wound as the zone winds its own. The current zone's
+  land is one draw (`zone.frag` `kLandSplat`): each vertex says how much rock (slopes under 0.8 up and the mountains'
+  upper half) and sand (a few units over the sea) cover it
+  (`HorizonMesh::splat`), the edges between broken up by the textures' own light and dark. The rock is mapped from all
+  three axes and blended by how the surface faces each, at half the zone's own scale, twice (the second turned and at
+  another scale, the two blended by a slow pattern over the world) and pulled half way to its own average colour: a
+  rock texture with bands in it (Qeynos Hills' `HHDROCKGRASS.BMP`) drew the same bands down every slope, as stripes.
+  The sand is the zone's level texture that says so by its name (`sand`, `beach`), else its ground made sandy (grey,
+  then warmed). The ground's own repeat is broken up by itself at a fifteenth of its scale. The sea is drawn from both
+  faces, since a classic water surface is two sheets, one
+  facing each way, and says nothing of which is up (up to 0.7 the facing taken from it culled the whole sea from
+  above, so the land's sea showed as bare floor: Butcherblock's and Lake Rathetear's). Its vertex colour is the level ground's median baked light, darker in woods-like
   patches on the level land, in the valleys and in broad patches that keep the texture's repeat from showing. The
   log says what it used: qeytoqrg 36892 triangles, ground `XGRASSDIRT2.BMP`, rock `HHDROCKGRASS.BMP`; butcher with
   10108 water triangles.
-- **Neighbour zones**: past a zone line the land takes the shape of the neighbour's ground (above, "Neighbour
-  zones": `render::HorizonSource`, the band, the cache): from the zone's edge it eases onto that ground, follows it,
-  and fades back into the hills past it. Where a neighbour is drawn, it draws its squares of the land itself with its
-  own ground faded into the zone's (`ZoneRenderer::footprint`, its squares), and the current zone collapses its
-  land's ground and rock triangles there (`ZoneRenderer::set_distant_hidden`, by `HorizonField::mesh_square` of each
-  triangle's middle), in index buffers of the land's own (one per frame in flight), whenever the neighbours drawn
-  change.
 - **When**: outdoors (time types 1, 2, 5), under an open sky (1, 2, 4) or none (gfaydark, everfrost); not under the
   planes' and Luclin's painted skies. A thick fog, lava, a thick-fog region, a storm and the night hide it as they hide
   the zone, by the same haze.
 - **Cost**: in Qeynos Hills about 99,000 triangles in 256-unit chunks (44,000 before its squares were kept fine out to
-  2500 units past the zone, which the neighbours' ground needs), culled with the zone's; no shadows (neither cast nor
+  2500 units past the zone), culled with the zone's; no shadows (neither cast nor
   drawn into the sun's cascades or the cover and water maps). Looking out over it, 9,000 more triangles and 70 more
-  draw calls; the frame time did not move.
+  draw calls; the frame time did not move. The splatted look costs a little: at 1600 x 900 with the vsync off, looking
+  west over Qeynos Hills' coast 1.00 ms a frame against 0.96 with the plain land, and north over Butcherblock's woods
+  1.26 to 1.30 against 1.17 (the rock and the sand are sampled only where a vertex has some: sampled everywhere, 1.19
+  and 1.43).
+- **Its trees** (`render::horizon_trees`, `render/tree_impostor.h`): the zone's own trees stand on the land's woods.
+  The zone's commonest placed plants at least 20 units tall (`render::kLandTreeMinHeight`) are its trees, at most
+  three kinds, each placed at least a quarter as often as the commonest and at most twice its height (North Karana
+  walls its edges with RPINE1, 304 units tall by its 91-unit TREE5, which across the land stood as a wall of giants).
+  Each is drawn once at load, on the CPU, into a picture from two sides (its own textures, the far side of its crown
+  a little darker; 2 x 2 samples a texel, the cover in alpha) carried by two crossed cards, cut out and two-sided,
+  with their normals up so they take the light the land does; thousands of them are drawn instanced, 4 triangles
+  each, tinted by the median of the zone's light on that tree's placements. They stand from 256 units past the
+  zone's edge out to 7000, as far apart as the zone's own trees stand over its level ground (a third of that in the
+  land's woods, the darker patches its shade paints, and one and a half times it elsewhere), fewer past 2500 (as
+  2500 over the distance), on the land's surface as its mesh draws it, 2 units sunk; not on the sea, the mountains'
+  rock, slopes steeper than 0.85 or in the zone's pockets; at most 40,000, the nearest kept. They cast no shadows and
+  go with the land (`set_distant`). Seen in the zone viewer (up to 0.7, with the neighbours' ground): Qeynos Hills
+  2,610 trees, Butcherblock 4,823, South Karana 13,949; placing
+  them takes 16 to 58 ms of the zone's build; in South Karana at 2560 x 1440 the frame took 1.29 ms with them and
+  1.22 without (178 more draw calls).
 
-`display.horizon_hills` (Options, Horizon Hills) turns it off; the viewer takes `--no-horizon`.
+Out to 300 units past the zone's terrain it grows the zone's grass (Zone flora, "Past the zone's edge").
+
+`display.horizon_hills` (Options, Horizon Hills) turns it off, its trees with it; the viewer takes `--no-horizon`, and
+`--no-land-trees` for the land without its trees.
+
+## Sky zones
+
+A zone that floats in the sky, with open sky under its ground (`render::horizon_open_below`: Plane of Sky `airplane`,
+Plane of Air `poair`), gets in the modern lighting:
+
+- **No land round it and no fog past its edge**: they would be ground where there is none.
+- **Its own painted sky dome**, not the atmosphere, which goes into the haze below the horizon; and the dome and its
+  cloud layers drawn again mirrored under the horizon, behind themselves (`SkyFrame::mirror_below`), so the sky goes on
+  to the nadir past the dome's foot, and past that the background is the open sky's colour straight up
+  (`render::open_sky_below`), not the zone's fog.
+- **The haze in the sky's own colour** at the horizon (`render::haze_target`, `in_the_sky`), whatever the zone's fog:
+  PEQ's zone table gives Plane of Sky a black fog, which turned its far islands, and everything under them, black.
+
+Its sky is the plain one (sky 1 in PEQ's zone table), so nothing the server sends says so, and the zone's shape does
+not either: the share of open air between the zone's pieces of ground was 14 % in Plane of Sky but 3 % in Plane of
+Air, against up to 6 % in the ordinary outdoor zones measured (and 27 to 35 % in the box round East Karana's, North
+Ro's and Trakanon's level ground). So the zones are listed by name ([docs/unknowns.md](Known-Gaps), World rendering).
+
+## Zone edge fog
+
+In the modern lighting, outdoors and out of the water, a fog bank lies on the ground past the zone's own terrain, so
+at a zone line the world fades into mist instead of ending, and the land round the zone (Horizon hills, above) is not
+seen up close; its taller hills and mountains rise out of the bank far off. Hailstone's own; the original drew nothing
+past a zone's geometry and hid that in its fog wall. It replaces drawing the zones past the lines (up to 0.7), which
+showed walls, filler and seams there.
+
+- **Where** (`render::zone_fog_field`, `render/zone_fog.h`): the land's field (`render::HorizonField`, its 64-unit
+  squares): each open square's distance to the zone's terrain, and as the bank's floor the zone's lowest ground by its
+  edge (the nearest covered square's lowest terrain, or its water's surface over that, smoothed; never over the edge's
+  height the land starts from). Not the edge's highest terrain: East Freeport's walls and cliffs lifted the bank
+  hundreds of units over the open ground and into the sky; walls and cliff tops stand out of it instead. On the zone's
+  own squares and in a pocket its terrain closes round there is none. Packed into an RGBA8 texture (distance in steps
+  of 16 units, floor over the zone's range of floors); past the grid the distance goes on growing.
+- **How thick**: density 0.0025 a unit (1000 units of it leave 8 % of the light; 0.006 until it was found a little
+  strong) times a ramp from 0 at the zone's
+  terrain to 1 at 1400 units past it, smooth, up to a top 250 units over its floor, thinning out over 100 either
+  side of it. So across open ground at a zone line it thickens until nothing shows, looking up the sky is clear (30
+  degrees up, under 10 % of it is hidden), and from a hill one looks down on the bank's top.
+- **Never round the player** (the camera is always in the zone, whatever the field says): none within 300 units of the
+  camera, full by 900. Where the field has the camera past the zone's terrain (ground the field does not count: it is
+  made from the zone's terrain mesh alone, and East Freeport's ground by its North Ro gate is placed objects), the fog
+  is pushed out by that much and its floor kept under the camera's feet; before, the camera stood in the bank there
+  and the sky above it was fogged.
+- **Broken up** (`shaders/zone_fog.frag` only; the CPU functions give the mean): the top rises and falls by up to
+  100 units over swells about 900 units across, and the thickness varies in patches (0.45 to 1.55 times, about 360
+  across), both drifting slowly with the time (6 and 2.5 units a second; the clock is wrapped every 4096 s, when the
+  mist shifts once).
+- **Drawn** (`VkContext::set_zone_fog_field`, `set_zone_fog`): a full-screen pass right after the scene ends, before
+  the AO, the bloom and the upscalers, so they all see the fogged picture. Each pixel's line of sight is marched from
+  the camera to the depth (the sky's to 16000 units, at most the far plane) in 40 steps, closer together near the
+  camera (t = length s^2), with a 4 x 4 ordered dither, stopping where under 0.1 % shows through; the fog's colour is
+  the haze's 1.35 times as bright (`kZoneFogLift`: the haze's own read a little dark as a mist close by) with its sun
+  glow (as `apply_haze`), blended over the scene by what shows through. The field is uploaded
+  when the zone's land is built (a new zone), the old one retired with the frames that use it. In North Karana at
+  1280 x 720 on an RX 9060 XT the pass took 0.21 ms of the GPU (the AO 0.26).
+
+`display.zone_fog` (Options, Zone Edge Fog) turns it off; the viewer takes `--no-zone-fog`, and logs the field and the
+distance past the zone's terrain at the camera.
 
 ## Smoothed ground
 
@@ -1244,8 +1813,7 @@ everything else that must agree with the server's geometry. The refined copy goe
 use; the lawn and the plants stand on it, and the flora's cover test sees it.
 
 - **Ground:** the solid, opaque triangles of the classic (WLD) terrain meshes. Not cut-outs, translucent or invisible
-  surfaces, passable ones (water), heightmap tiles or EQG meshes. Neighbour zones are drawn from their own terrain,
-  flat.
+  surfaces, passable ones (water), heightmap tiles or EQG meshes.
 - **Normals:** corners are welded by position (to 1/128 unit) across meshes and materials, and each corner of a
   triangle takes the angle-weighted average of the faces round it within 45 degrees of its own face. Hills turn
   smooth; a wall's foot, a cliff's edge or a building's corner stays sharp.
@@ -1331,6 +1899,9 @@ three-stage build and the pack's files).
      Lanczos and thresholded.
    - Textures of 16 texels or less, the game's own normal maps and EQG data maps (coverage, palettes, masks) are
      only Lanczos-scaled and get no maps.
+   - The built-in upscaler (`texpack::upscale_texture`) refuses a texture whose output, or its colour model's padded
+     output, would pass 8192 x 8192 texels (`kMaxUpscaleTexels`): its float planes take 16 bytes a texel. The job
+     notes the error and goes on.
    - A stopped run resumes.
    - `--redo-alpha STAMP` makes the textures with an alpha channel again where their outputs are older than the file
      STAMP: for a work folder upscaled while a DDS's colour under alpha 0 was still overwritten (packs built before
@@ -1414,7 +1985,9 @@ The pack folder is the one `display.texture_folder` (the viewer's `--textures`) 
 zone loads (`Zone::draw_objects`).
 
 - **Frame:** glTF's own, Y up; its units are EQ units, and glTF (x, y, z) is the zone's (x, -z, y). Front faces are
-  counter-clockwise; each node's transform is applied.
+  counter-clockwise; each node's transform is applied, made top-down as the node tree is walked, and primitives
+  that share their accessors under one transform share their vertices (found in a hash map), so a file of many
+  nodes or primitives loads in time linear in them.
 - **Materials:** a material's base colour texture names its texture by its image's URI: the file name is looked up as
   a replacement texture is (the zone's subfolder first, so a model's textures can sit beside it), any extension, with
   its `.n` and `.r` maps. `MASK` is drawn as a cut-out, `BLEND` at 50 %, `doubleSided` without culling. Images inside
@@ -1427,11 +2000,18 @@ zone loads (`Zone::draw_objects`).
   tint; the buffer's first entry is the identity, which the zone's own geometry uses, so one set of pipelines draws
   both). Each placement of each level is a chunk of its own, and neighbouring placements in view go in one call.
   Qeynos Hills with the generated trees: 52,000 vertices and 146,000 indices on the GPU, from 3.7 million and
-  8.3 million (266 MB of vertices) when every placement was a copy. A neighbour zone's placements are moved with it
-  and kept whole or left out by where they stand, not cut at the zone line.
+  8.3 million (266 MB of vertices) when every placement was a copy.
 - **Light:** a placement's baked light is one colour per vertex of the game's mesh; the replacement takes their
   average as its instance's tint, which multiplies its own vertex colours (a generated tree's shade inside its crown).
-- **Plants:** a replacement sways in the wind as the game's object would (`is_plant`): its cut-out parts flutter.
+- **Plants:** a replacement sways in the wind as the game's object would (`is_plant`): its cut-out parts flutter. One
+  with levels of detail (a generated tree) does not flutter, and its branches sway whole (`render::plant_sway`,
+  `assets::Mesh::sway_heights`): the generator gives each vertex the height it sways as, in the second UV set
+  (glTF TEXCOORD_1, asset extras `hailstone_sway`), a branch with its needle sprays the height of its
+  root on the trunk, the trunk and the far cards their own. A sway by each vertex's own height, or a flutter, moved
+  a branch's crossing cards apart, so up close its leaves seemed to flip back and forth (a third of the bend without
+  the flutter still did). A generated tree from a pack built before stands still. Generated trees stood still for a
+  while because a pine still flickered by its swaying branches; the cause was the upright card of the clump once at
+  each branch's end (Styles, below), and with the clumps gone the branch sway is calm.
 - **Levels of detail:** a node's extras `{"hailstone_lod": [near, far]}` draw its meshes only from `near` to `far` world
   units from the camera (`MeshPart::lod_near`, `lod_far`). The zone renderer keeps each band's draws apart, a chunk
   for each placement, and chooses by the camera's distance to where the placement stands (`render/lod_bands.h`), so
@@ -1460,12 +2040,20 @@ trees are a trunk of a few solid prisms under crossed cut-out cards. Each new tr
 - **Leaves:** points spread over the cards and kept where their texture is opaque give the crown's shape; turned round
   the trunk, they fill it. The leaves are drawn in colours picked from the game texture's opaque texels, then scaled
   to its mean, so an autumn tree keeps its yellows among its greens.
-  The gaps narrower than a few texels inside a spray or a cluster are filled with a shadowed base (a closing of the
-  cut-out): pinholes of sky between needles flickered as the tree swayed a fraction of a pixel. A needle spray's two
+  The gaps up to a few dozen texels across inside a spray or a cluster (3.5 % of the picture's side for needles, 3 %
+  for leaves) are filled with a shadowed base (a closing of the cut-out), so a spray is cut out along its outer edge
+  only: thin holes showing the dark or the sky behind it shimmered as the camera moved. A needle spray's two
   layers are close in shade and its twigs a darker shade of the needles, not brown: stark stripes and bright twig
-  lines shimmered as the camera moved and read as streaks from afar.
+  lines shimmered as the camera moved and read as streaks from afar. Each needle's shade goes only 0.4 of the way
+  from the spray's mean towards the palette colour it picked (the game textures' palettes reach near white), and
+  the gaps are filled at 0.8 of the mean: needles a few texels wide in stark light and dark changed every pixel
+  they covered as a spray swayed or the camera moved, a flicker standing by a tree and a shimmer walking through a
+  forest. In the zone viewer (frames 4 ms apart, pixels changing by more than 12) that took a flight over Greater
+  Faydark from 11 % to 5 % (the game's own trees 3.5 %) and standing by Lake Rathe's pines in the wind from 0.67 %
+  to 0.14 %; the shadows, MSAA, anisotropic filtering and the levels of detail made little difference.
 - **Styles:** a pine (a single upright trunk up into leaves widest low down) grows whorls of drooping branches with
-  two crossed needle sprays and a clump at each end up a leader, the whorls three units apart or more (9 to 18) with
+  two crossed needle sprays up a leader (no clump of crossed cards at a branch's end: its upright card showed as a
+  flat slab from beside the tree), the whorls three units apart or more (9 to 18) with
   four to six branches each, so the crown shows gaps; a broadleaf tree grows branches into the crown by space
   colonisation (Runions, Lane and Prusinkiewicz 2007), leaf clusters at their tips; a willow hangs strands from its
   upper branches. A dead tree (`dead`: Everfrost's and Dagnor's Cauldron's bare pines) grows a few long limbs from its
@@ -1497,7 +2085,8 @@ trees are a trunk of a few solid prisms under crossed cut-out cards. Each new tr
   in a view full of trees (3.29 ms from 3.47; zone viewer, offscreen). Each kind of tree is stored once (instanced),
   so the triangles cost no memory per tree.
 
-The rules are lines of the studio's zone files (`tree <object> = <style> [<bark material>]`); the 34 zones with
+The rules are lines of the studio's zone files (`tree <object> = <style> [<bark material>]`; the object a name of
+letters, digits, `_` and `-`, since it names the tree's files); the 34 zones with
 ground rules have them (129 trees in the 30 that have trees). A tree comes out the same on every build (its seed is its zone and name). Seen in the zone viewer, not
 in a live session. Open: leaves thin out in the smaller mips of a cut-out.
 
@@ -1515,9 +2104,13 @@ before the actors.
 
 ## Name plates
 
-NPC names are drawn in the spawn's consider colour (`game::con_rgb` of `game::con_level`, the colour Hailstone's target plate already uses) instead of this client's yellow (255, 220, 120). Mercenaries keep their blue and corpses stay grey, while other players' names stay light blue. This is a deliberate difference (Hailstone option `con_name_colour`, Options > Display, `hailstone.ini` `display.con_name_colour`, default on); turning it off restores the yellow for NPC names. The target keeps its consider colour in both settings.
+NPC names are drawn in the spawn's consider colour (`game::con_rgb` of `game::con_level`, the colour Hailstone's target plate already uses) instead of this client's yellow (255, 220, 120). Mercenaries keep the original's amber (`#e1b511`, `game::mercenary_name_colour`) and corpses stay grey, while other players' names stay light blue. This is a deliberate difference (Hailstone option `con_name_colour`, Options > Display, `hailstone.ini` `display.con_name_colour`, default on); turning it off restores the yellow for NPC names. The target keeps its consider colour in both settings.
 
-Neither colour is the original's: PlayerClient::SetNameSpriteTint gives every NPC but a mercenary one fixed tint (0xad, 0xb8, 0x17) and only flashes the target's toward white; the con-coloured target plate is Hailstone's look too (`draw_nameplates`). Which name sprites are drawn, and their parts: [docs/mechanics.md](Mechanics#name-sprites) "Name sprites".
+GM names are green (`#1da64b`) as the original draws them (`game::gm_name_colour`, after PlayerClient::SetNameSpriteTint @0x58bf00): a spawn with the gm flag that is not a live NPC (type 1) and is neither anonymous nor roleplaying (the spawn's Anon field 0; `/anon` and `/roleplay` both drop it). It covers the player's own GM character. A corpse is never green, a deliberate difference: the original keeps the green on a corpse that carries the flag, where Hailstone shows the ordinary corpse colour (stock EQEmu sends corpses without the flag, so only a server that sends it would show the difference). A targeted GM keeps the green instead of taking the consider colour: the original fades the target's tint toward white, and keeping the green is this client's choice. There is no option; it is the original's colour.
+
+The other colours are not the original's: PlayerClient::SetNameSpriteTint gives every NPC but a mercenary one fixed tint, teal (`#17b8ad`), and only flashes the target's toward white; the con-coloured target plate is Hailstone's look too (`draw_nameplates`).
+
+SetNameSpriteTint's colour is three bytes that it hands to the actor's `SetStringSpriteTint(const RGB*)` (CActorInterface vtable +0x190, CHierarchicalActor::vf100 @0x10040f00 in EQGraphicsDX9.dll). The bytes are blue, green, red in that order. eqlib declares the slot with its `RGB` type, whose bytes are Blue, Green, Red, Alpha (a little-endian 0xAARRGGBB, the D3D colour). MacroQuest2's caption colours call the same slot with con colours written as 0xAARRGGBB values (red 0xFFFF0000), and those names show in their con colours. The original's own tints agree: PvP names, bytes 14 14 a6, come out red; the PvP-team scheme makes the evil races' names orange-red (00 80 ff) and the elves' yellow (00 ff ff). So the bytes 4b a6 1d are the green `#1da64b`, a mercenary's 11 b5 e1 are amber `#e1b511` (this client used to read them red first and drew mercenaries light blue), and the NPC tint ad b8 17 is teal `#17b8ad`. The rof2decomp rewrite's `set(r, g, b)` names the bytes in memory order and does not mean they are red first. Which name sprites are drawn, and their parts: [docs/mechanics.md](Mechanics#name-sprites) "Name sprites".
 
 The plates are a 2D overlay. Each name is drawn through a pipeline of ours (`app/nameplate_layer.h`, `shaders/plate_depth.*`) that compares its pixels with the current frame's scene depth (`VkContext::overlay_depth_view`, the depth the AO reads). Where a surface lies more than 3 units nearer than the plate's head, its text is occluded and not drawn. Walls, objects, doors and characters can occlude a name; a pole or wall edge affects only the covered pixels. The target's name is tested too, unless the option `target_plate_through_walls` (Options > Display "Target Name Through Walls", `display.target_plate_through_walls`, default off) is on: then it is shown behind any geometry, a sight of the target the original does not give. The depth test is Hailstone's own rendering rule. It replaces the earlier CPU test, a line of sight from the camera to the head point through the zone's collision mesh (terrain and placed objects only): that hid a name as a whole, the target's too, when the one point was blocked, and drew it over everything when it was not.
 
@@ -1542,28 +2135,91 @@ Names that overlap each other are drawn from the farthest to the nearest, so the
 
 The target's highlight (the dark plate, the edge in its colour and the bobbing marker) is the option `target_plate_highlight` (Options > Display "Highlight Target Name", `display.target_plate_highlight`, default on); off, the target's name is plain in its colour. If the pipeline cannot be made (a missing shader) the log says so and the names are drawn over the scene. Offline check (the zone viewer, no server; needs a GPU, a display and the game folder, so not in `hailstone_tests`): `tools/probe_test.py --hailstone build/hailstone/hailstone --game-dir DIR` runs the viewer twice in the Bazaar. `--plate-test` draws test names (magenta) through the same `NameplateLayer` as the client, each placed from the CPU's rays into the zone (`app/plate_test.h`) so that it is known what the scene should do to it: in front of everything it covers, behind it all, or in between. `--plate-test-no-depth` draws the same names with no depth test. The script counts the magenta pixels of each name in both screenshots: a front name must keep 95 % of them, a behind name lose all but 2 %, a partial one lose some. The CPU side is in `tests/plate_test_test.cpp`.
 
+## Detected settings
+
+The first start fits the graphics to the computer (`render/graphics_tier.h`), so a weak machine does not start with
+everything at its highest. Before the settings are first read, the GPU in use and the CPU are sorted into a tier:
+
+| | Tier |
+|---|---|
+| Discrete GPU, 6 GiB of its own memory or more (its largest device-local heap) | High |
+| Discrete GPU, 3 to 6 GiB | Medium |
+| Discrete GPU under 3 GiB | Low |
+| Integrated GPU: Apple's | Medium |
+| Integrated GPU: any other (Intel, AMD); a software renderer or a virtual GPU | Low |
+| Then the CPU: under 4 threads | Low at most |
+| Under 6 threads | Medium at most |
+
+Low and Medium are the Options window's quality presets of the same names (Graphics > Preset: shadows,
+anti-aliasing, ambient occlusion, distance blur, view distance), with a few more of the costlier settings; High
+leaves every one at its default, so it never picks Ultra. Low also turns upscaling and frame generation off, as they are by default, so Detect turns off an FSR 3.1 the player picked (each
+costs a fixed share of the frame at the output's size, whatever the render scale; on an Intel Iris Xe tablet FSR 3.1
+was far slower than FSR 1) and draws with the classic lighting and no radial flora; Medium and High keep what the player chose for
+those four (kept), and Options > Graphics notes on a Low computer that FSR 3.1 and frame generation are slow there:
+
+| Key | Low | Medium |
+|---|---|---|
+| `display.shadows` | 0 | 1024 |
+| `display.msaa` | 1 | 2 |
+| `display.ao` | 0 | 0 |
+| `display.distance_blur` | 0 | (default) |
+| `display.view_distance` | 1.5 | 2.0 |
+| `display.light_shadows` | 0 | 4 |
+| `display.render_scale` | (default) | (default) |
+| `display.horizon_hills` | 0 | (default) |
+| `display.volumetric_clouds` | 0 | (default) |
+| `display.grass_density` | 50 | 75 |
+| `display.tree_detail` | 50 | (default) |
+| `display.upscaler` | off | (kept) |
+| `display.frame_gen` | 0 | (kept) |
+| `display.lighting` | classic | (kept) |
+| `display.grass` | 0 (Radial Flora off) | (kept) |
+
+The tier is written only to a new install's `hailstone.ini` (one with no `display.` key yet; the asset folder the
+picker saves first does not count). An existing install keeps its settings. Either way the tier found is saved as
+`display.gpu_tier`, and the detection does not run again while that key is there; the log names the GPU, its
+memory, the CPU's threads and the tier. A character's settings file starts as a copy of `hailstone.ini`'s keys, so
+characters made later start at the tier too.
+
+Options > Graphics > Detect (gamepad: Display > Graphics for this computer) detects again and applies the tier over
+the settings there, each key a tier leaves at its default erased; anti-aliasing and the upscaler change at the next
+start, as always. The thresholds are a guess at what each class of hardware runs well, not a measurement: a GPU's memory
+stands in for its speed, and an integrated GPU's heap (the system's memory) says nothing, so every integrated GPU
+but Apple's is Low.
+
 ## Settings
 
 In `hailstone.ini`, and in the Options window (`ui/modern/options.lua`, this client's own window: its Display and
 Graphics tabs; the client's options by name in `app/client_app_options.cpp`, the graphics ones `display_option`); the
-viewer (`--zone`, `--model`) takes `--msaa`, `--tonemap`, `--exposure`, `--render-scale` and `--sharpness`.
+viewer (`--zone`, `--model`) takes `--msaa`, `--tonemap`, `--exposure`, `--render-scale`,
+`--sharpness` and `--upscaler`, `--frame-gen` and `--screenshot-generated`. The client takes `--lighting` (`classic`,
+`smooth`, `modern`; `none` is the viewer's alone), `--msaa`, `--tonemap`, `--exposure`, `--shadows`, `--light-shadows`,
+`--no-ao`, `--depth-prepass`, `--bloom`, `--render-scale`, `--sharpness`, `--upscaler`, `--frame-gen` and
+`--view-distance` as the `display.*` settings they stand for (`app/display_flags.h`), for that run only: they go over
+hailstone.ini's and the character's values and are never saved (`Config::set_run_override`), and a change to one of
+them in the Options window takes over and is saved as usual.
 
 | Key | Values | Default | |
 |---|---|---|---|
-| `display.msaa` | 1, 2, 4, 8 | 4 | samples per pixel, cut to what the GPU supports; read at start-up |
-| `display.render_scale` | 50 .. 100 | 100 | percent of the 3D view's size the scene is drawn at; below 100 FSR 1 upscales it (The frame); the UI stays sharp |
-| `display.sharpness` | 0 .. 1 | 0.5 | FSR 1's sharpening (RCAS) below a render scale of 100; 0 none |
-| `display.tonemap` | auto, none, agx, aces | auto | auto: AgX (with a little extra saturation) for modern, none for classic |
+| `display.msaa` | 1, 2, 4 | 4 | samples per pixel, at most 4 (`render::kMaxMsaa`; 8 and up are drawn at 4), cut to what the GPU supports; off under `display.upscaler = taa`; read at start-up |
+| `display.render_scale` | 33 .. 100 | 100 | percent of the 3D view's size the scene is drawn at; below 100 the upscaler (`display.upscaler`) brings it up (The frame); the UI stays sharp. Options > Upscale Quality's presets set it (`render::UpscaleQuality`): Native AA 100, Quality 67, Balanced 59, Performance 50, Ultra Performance 33 (FSR's ratios, 1.5x .. 3x); any other value shows as Custom |
+| `display.upscaler` | off, fsr1, taa, fsr3 | off | off (the default on every computer): no upscaling and no frame generation, the view drawn at full size whatever `display.render_scale` and `display.frame_gen` say (both kept for later; applied at once, a temporal upscaler already running stays as anti-aliasing until the next start); fsr1: FSR 1 below a render scale of 100; taa: temporal anti-aliasing and upscaling at every render scale, MSAA off (Temporal upscaling); fsr3: the same with AMD FSR 3.1's upscaler (AMD FSR 3.1; taa where the GPU lacks what it needs); read at start-up |
+| `display.frame_gen` | true, false | false | present a frame made between each two real ones (Frame generation); only with `display.upscaler` taa or fsr3; forces vertical sync and holds the game to half the refresh; applied at once |
+| `display.sharpness` | 0 .. 1 | 0.5 | RCAS sharpening: FSR 1's below a render scale of 100, the temporal upscaler's or FSR 3.1's own at every scale; 0 none |
+| `display.tonemap` | auto, none, agx, aces, soft | auto | auto: AgX (with a little extra saturation) for modern, soft for smooth classic (Smooth classic lighting), none for classic |
 | `display.exposure` | EV | 0 | the scene is scaled by 2^EV before the tonemap |
 | `display.shadows` | 0, 256 .. 8192 | 2048 | texels per side of each shadow cascade; 0 off; modern only |
 | `display.light_shadows` | 0 .. 8 | 8 | how many lights cast shadows (Light shadows: the zone's, the carried light, spells); 0 off; modern only |
 | `display.light_shadow_size` | 128 .. 1024 | 512 | texels per side of each face of a light's shadow cube |
 | `display.view_distance` | multiplier | 2.5 | the modern mode draws this many times further than the classic client (at most 12000 units), into haze; picking keeps the classic distance |
 | `display.ao` | 0, 1 | 1 | screen-space ambient occlusion; modern only; viewer `--no-ao` |
-| `display.depth_prepass` | 0, 1 | 0 | draw the zone's opaque geometry depth-only first, then colour it with the depth test equal; the current zone only, read when a zone loads; modern only; viewer `--depth-prepass` |
+| `display.depth_prepass` | 0, 1 | 0 | draw the zone's opaque geometry depth-only first, then colour it with the depth test equal (Depth Pre-pass); switched from the next frame (`ZoneRenderer::set_depth_prepass`; a zone builds its two pipelines either way, a neighbour zone none); modern only; viewer `--depth-prepass` |
 | `display.distance_blur` | 0, 1 | 1 | the far distance's slight blur; modern only |
-| `display.neighbour_zones` | 0, 1 | 1 | the zone past an outdoor zone line drawn in the distance (Neighbour zones); modern only; `/neighbourzones [on \| off]` |
 | `display.horizon_hills` | 0, 1 | 1 | land round an outdoor zone past its edges (Horizon hills); modern only; viewer `--no-horizon` |
+| `display.zone_fog` | 0, 1 | 1 | the fog bank on the ground past an outdoor zone's edge (Zone edge fog, Zone Edge Fog); modern only; viewer `--no-zone-fog` |
+| `display.volumetric_clouds` | 0, 1 | 1 | clouds marched through the air over the plain skies, in place of the painted cloud layer and patches (Volumetric Clouds); modern only; viewer `--no-clouds` |
+| `display.worker_threads` | -1, 0 .. 16 | -1 | the frame's worker threads (Worker threads); -1 one fewer than the hardware threads, at most 6; 0 none; read at start-up |
+| `display.parallel_record` | 0, 1 | 1 | the scene's and the shadow layers' draws recorded on the worker threads into secondary command buffers (Worker threads); 0 records them on the main thread; read at start-up |
 | `display.smooth_ground` | 0, 1 | 1 | a classic zone's ground drawn smooth and curved (Smoothed ground); read as each zone loads; viewer `--no-smooth-ground` |
 | `display.tree_detail` | 50 to 200 | 100 | how far a texture pack's replacement models (generated trees) keep their nearer levels of detail, in percent of their own distances (Tree Detail Distance); viewer `--tree-detail` |
 | `display.target_ring_cues` | 0, 1 | 1 | the target ring's sweep on a new target and pulse while attacking (Target Ring Cues; The target ring) |
@@ -1578,17 +2234,19 @@ viewer (`--zone`, `--model`) takes `--msaa`, `--tonemap`, `--exposure`, `--rende
 | `display.contrast` | 0.5 .. 1.5 | 1 | around mid grey, after the tonemap |
 | `display.gamma` | 0.5 .. 1.5 | 1 | after the tonemap; above 1 lifts the shadows |
 | `display.color_grade` | 0, 1 | 1 | the modern lighting's colour grade by time of day, weather and zone (Colour grade); viewer `--no-grade` |
-| `display.lighting` | modern, classic | modern | `render/scene_lighting.h`; `/lighting` switches; `enhanced` is read as modern |
+| `display.lighting` | classic, smooth, modern | modern | low to high (Smooth classic lighting); `render/scene_lighting.h`; `/lighting` switches; `enhanced` is read as modern |
 | `display.window_mode` | windowed, borderless, fullscreen | windowed | borderless: a window over the whole display at the desktop's mode; fullscreen: exclusive at `display.resolution` |
 | `display.resolution` | WxH | the desktop's | the fullscreen mode (the closest the display has); in a window, the Options window's Resolution sets the window's size |
 | `display.vsync` | off, on, adaptive | on | the present mode: immediate (else mailbox), FIFO, FIFO relaxed; FIFO when the surface lacks one |
-| `display.max_fps` | 0, 10 .. 1000 | 0 | frame cap (0 none); `--max-fps` takes precedence |
+| `display.max_fps` | -1, 0, 10 .. 1000 | 0 | frame cap (0 none; on the login, server select, character select/creation and loading screens, including the last stretch of a zone-in, an unlimited cap, or Auto with no refresh rate, counts as 240; a set cap is followed exactly); `--max-fps` takes precedence (`--max-fps auto` for -1). -1 (Hailstone's own, the Options window's Auto) caps just under the refresh rate of the display the window is on now (`platform::Window::refresh_rate`, read each frame so it follows the window): refresh - refresh² / 3600, rounded down (`app::auto_frame_cap`: 59 at 60 Hz, 116 at 120, 138 at 144, 224 at 240), which keeps a variable-refresh display's frames inside its range so vsync's queue never fills; no cap when the system gives no refresh rate. Each frame starts one period after the last one's deadline, or at once when a long frame has passed it (`app::next_frame_deadline`; a late frame is not made up by running the next ones back to back, which made a later frame wait on the GPU), and the wait is `platform::precise_sleep_until`: the system's sleep (on Windows a high-resolution waitable timer) to 1 ms before the deadline (0.5 ms on POSIX; 16 ms on Windows without such timers, before 10 1803), then a spin that yields between looks at the clock |
 | `display.background_fps` | -1, 0, 1 .. 1000 | 0 | frame cap while another window has the focus (0: as `display.max_fps`; -1: nothing drawn, the Options window's "0"). Below 10 the loop runs on at 10 a second (the game clock catches up at most 250 ms a frame) and draws only that many frames, or none (`app/frame_pace.h`); a frame not drawn is run as a minimised window's is |
 | `display.flora_distance` | units, 400 .. 1200 | 400 | how far the flora is drawn (Radial flora) |
+| `display.grass_density` | percent, 25 .. 200 | 100 | how thick Hailstone's lawn grows (`render::lawn_lod_blades`) |
 | `display.zone_flora` | on, off | on | Hailstone's flora for zones with a rules file (Zone flora), read as each zone loads |
 | `display.extra_shields` | on, off | on | a deliberate difference: shields RoF2 does not list (`game::is_shield_model`, [docs/formats/characters.md](Format-Characters) "Held items") go on the shield point, not in the hand; read at start-up |
-| `display.texture_folder` | pack name, absolute folder, off | `textures/default` | replacement textures (Texture overrides): the folder indexed at start, its files read as each zone loads; the Options window's Textures section (from the next start) and Hailstone Texture Studio set it |
+| `display.texture_folder` | pack name, absolute folder, off | `textures/default` | replacement textures (Texture overrides): the folder indexed at start, its files read as each zone loads; the Options window's Textures section and the login screen's More options (both packs; from the next start) and Hailstone Texture Studio set it |
 | `display.fov` | fov units | none | the camera's field of view in 512ths of a circle (none: the classic 90, 63.3 degrees across below an aspect of 2); the Options window shows degrees, 45 .. 120 |
+| `display.gpu_tier` | low, medium, high | (detected) | the tier the first start found for this computer (Detected settings); present, the detection does not run again; kept in `hailstone.ini` with a character's settings |
 | `ui.scale` | percent, 0 | 0 | the UI's scale (0: the display's); read at start-up; `--ui-scale` takes precedence |
 
 ## Roadmap
@@ -1612,10 +2270,13 @@ viewer (`--zone`, `--model`) takes `--msaa`, `--tonemap`, `--exposure`, `--rende
 5. **Post and content**: (done) bloom; (done) foliage wind; (done) a texture override folder for upscaled packs;
    (done) built HD packs with normal and roughness maps (tools/texpack);
    (done) colour grading; optional TAA.
-6. **Upscaling**: (done) a render scale with FSR 1 (EASU + RCAS); next the temporal groundwork every temporal
-   upscaler needs (sub-pixel jitter on the projection, kept off picking and the nameplates; a motion-vector target
-   written by every scene pipeline, with last frame's camera, bones, wind time and object matrices; history reset on
-   zone-in, teleport and resize; a negative texture LOD bias), then a TAA/TAAU of our own on it, then FSR 2/3.1
-   (MIT) as the temporal upscaler. MSAA is off while a temporal upscaler runs, so cut-outs lose alpha-to-coverage;
-   particles, spells, water and lava need a reactive mask rather than motion vectors. DLSS, XeSS and frame
-   generation are not planned.
+6. **Upscaling**: (done) a render scale with FSR 1 (EASU + RCAS); (done) the temporal groundwork: sub-pixel jitter
+   on the projection, kept off picking and the nameplates; camera motion vectors from the depth; history reset on
+   zone-in, camera cuts and resize; a TAA/TAAU of our own on it (`display.upscaler = taa`, Temporal upscaling);
+   (done) motion written by the scene pipelines (last frame's bones, wind time and object matrices) and a reactive
+   mask; (done) FSR 3.1 (MIT) as a second temporal upscaler (`display.upscaler = fsr3`, AMD FSR 3.1); next a negative
+   texture LOD bias. MSAA is off while a temporal upscaler runs, so cut-outs lose alpha-to-coverage;
+   particles, spells, water and lava need a reactive mask rather than motion vectors; (done) frame generation of our
+   own on the engine's motion and depth (`display.frame_gen`, Frame generation); next maybe a choice of more than one
+   in-between frame for very high refresh rates, or AMD FSR 3.1's frame generation should ours fall short. XeSS and
+   FSR 4 are add-ons ("Upscaler providers"); DLSS is not planned.

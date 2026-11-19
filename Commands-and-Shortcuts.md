@@ -97,7 +97,7 @@ follow the RoF2 client; the ones Hailstone adds are marked as Hailstone's. For t
 | `/stopcast` | Stop casting. |
 | `/melody <gems>`, `/stopsong` | Twist songs; stop singing. |
 | `/discipline <name>`, `/stopdisc` | Use a discipline; end the active one. |
-| `/doability <n or name>` | Use an ability or skill. |
+| `/doability <n \| name>` | Use an ability or skill: button 1-10 of the Actions window, as RoF2; or (Hailstone's) the player's skill, discipline or activated AA of that name, in any case, as its Ability Book row uses it. A name more than one kind has is the skill's first, then the discipline's, then the AA's; a discipline's name may leave out its rank. |
 | `/pet <command>` | Pet commands (attack, back off, follow, guard, sit and the rest). |
 | `/shield`, `/shieldgroup` | Shield your target. |
 | `/targetgroupbuff [on\|off]`, `/tgb` | Group spells land on the target's group. |
@@ -105,7 +105,7 @@ follow the RoF2 client; the ones Hailstone adds are marked as Hailstone's. For t
 | `/aggrometer`, `/aggrolock` | The aggro meter and its lock. |
 | `/marknpc <1..3>`, `/gmarknpc`, `/rmarknpc`, `/clearmarks` | Group and raid NPC marks. |
 | `/indicator [on\|off]` | The target indicator, for this session. |
-| `/blockspell <display\|add\|remove\|clear> <me\|pet> [spell ids]` | Blocked buffs. |
+| `/blockspell <display\|add\|remove\|clear> <me\|pet> [spell ids]` | Blocked buffs. The lists are kept in the character ini and sent to the server at each zone-in; a spell the server takes as newly blocked comes off the player (or the pet), with the effects of its spell group. |
 | `/sheathe` | Sheathe or draw your weapons. |
 | `/duel`, `/decline` | Challenge your target to a duel; decline one. |
 
@@ -186,7 +186,7 @@ follow the RoF2 client; the ones Hailstone adds are marked as Hailstone's. For t
 | `/filter` | Chat filters. |
 | `/hotbutton <name> [colour] <text>` | Make a hot button from a line and put it on the cursor. |
 | `/loadskin <name> [keep]` | Load a UI skin. |
-| `/copylayout` | Copy another character's layout. |
+| `/copylayout` | Copy another character's layout. An ini no character or defaults file names is looked for beside the current layout file by its bare name; a path is not found. |
 | `/fontface <name>` | The UI font. |
 | `/viewport reset`, `/viewport <x> <y> <w> <h> [scale]` | The 3D view's area on screen. |
 | `/fullscreen [on \| off \| toggle]` | Full screen or windowed. |
@@ -196,7 +196,7 @@ follow the RoF2 client; the ones Hailstone adds are marked as Hailstone's. For t
 | `/bodytint` | The body tint window. |
 | `/facepick` | Change your face (player customization). |
 | `/clickthrough` | Click through windows. |
-| `/mousespeed <n>` | The pointer speed. |
+| `/mousespeed <n>` | The pointer speed, 0..10 (a number past either end is held to it: the original kept it as typed). |
 | `/combatmusic [on\|off]`, `/mixahead <1..100>`, `/reversesound <normal\|reverse>` | Sound settings. |
 | `/feedback`, `/bugreport`, `/report <name>`, `/petition <text>`, `/guidehelp <text>`, `/survey` | Feedback, bug report, reporting a player, petitions. |
 | `/url <address>`, `/www <address>` | Open a web address in your system's browser (`/www` adds `http://`). |
@@ -230,12 +230,20 @@ These are not in the original client.
 | `/abilitybook [auto [on\|off]]` | The Ability Book; `auto` turns autoskill on or off. |
 | `/finditem [text]`, `/advi [text]` | The Advanced Inventory, searching everything you have for the text. |
 | `/destroy` | Destroy the item on your cursor (the inventory's Destroy button). |
+| `/destroycursor <id>` | Destroy the item on your cursor without asking, only if its item id is `<id>`; never coin or a bag. For plugins ([docs/plugins.md](Plugins-and-Scripts)). |
+| `/stowcursor <id>` | Put the item on your cursor into your packs (never a worn slot), only if its item id is `<id>`. For plugins ([docs/plugins.md](Plugins-and-Scripts)). |
 | `/web [address]` | The in-game browser, on a new tab ([docs/browser.md](Browser)). |
 | `/luasocial [1..120 \| new]` | The Lua social editor. |
-| `/lighting [modern \| classic]` | Switch the lighting ([docs/graphics.md](Graphics)). |
-| `/neighbourzones [on \| off]` | Draw the zones past outdoor zone lines ([docs/graphics.md](Graphics)). |
+| `/lighting [modern \| smooth \| classic]` | Switch the lighting ([docs/graphics.md](Graphics)); without a mode, between modern and classic. |
 | `/screenshot` | Take a screenshot. |
 | `/perf` | The performance window. |
+| `/chattabs [help]` | List Hailstone's chat tab commands. |
+| `/chattabs status` | List chat windows by ID and bracket the selected tab in each window. |
+| `/chattabs next`, `/chattabs prev` | Cycle through tabs in the current chat window. |
+| `/chattabs new [title]`, `/chattabs close`, `/chattabs clear` | Add a tab to the current window, close the current tab, or clear its text. |
+| `/chattabs rename [title]`, `/chattabs renamewindow [title]` | Change the tab name or the window title. Omit the title to open the rename dialog. |
+| `/chattabs left`, `/chattabs right` | Move the current tab one place in its window. |
+| `/chattabs detach`, `/chattabs move <window ID>`, `/chattabs combine` | Give the current tab its own window, move it to another window, or bring all tabs into the current window. |
 
 ## Add-on and script commands
 
@@ -391,7 +399,9 @@ Each camera (first person, overhead, chase, user 1, user 2, tether) also has a k
 
 Housing item placement has its keys on Shift+Z, Shift+Q, Shift+W, Shift+E, Shift+R, Shift+D, Shift+F and Shift+G.
 
-Bound by default but doing nothing in Hailstone yet: F10 (full screen), F11 (network statistics), Alt+W (selector
+F10 toggles all in-game UI presentations, including addon windows, captions and selection/navigation overlays. Press it again to restore the interface; its window visibility and layout settings are retained. Remap **Toggle UI Display** in Options > Keys > Windows (either binding). Loading and pregame screens remain visible.
+
+Bound by default but doing nothing in Hailstone yet: F11 (network statistics), Alt+W (selector
 window), Alt+K (music player), Alt+V (adventure request window), Shift+Alt+R (release the mouse cursor), and the voice
 keys Num + and Ctrl+Tab (Hailstone has no voice chat).
 

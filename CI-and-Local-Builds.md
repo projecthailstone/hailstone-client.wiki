@@ -12,6 +12,12 @@ and on pull requests to `main`:
   `retired_release_files()` in `src/app/update_install.cpp`), let through by file and exact line shape.
 - `wiki`: `tools/sync_wiki.py --check`, every document of `docs/`, `CONTRIBUTING.md` and `server/README.md` has a
   wiki page and no link points at a missing file ([docs/wiki.md](Wiki)).
+- `ui-api`: the shared UI contract's generated files are fresh: `tools/migrate_ui_api.py --check` (the shipped
+  packs call `hs.UI`), its `--mock-adapter --check` (`tests/lua_ui_api_mock.lua`) and `tools/gen_ui_api_docs.py
+  --check` (`[docs/ui-api-reference.md](UI-API-Reference)`, which links each binding's file, not a line, so an edit elsewhere in it does
+  not make the page stale); then the Python tests of those tools and of `tools/make_addon.py`'s UI and autoload
+  packages (`tests/test_migrate_ui_api.py`, `test_gen_ui_api_docs.py`, `test_make_addon_ui.py`,
+  `test_make_addon_autoload.py`).
 
 One workflow builds: `.github/workflows/macos.yml` ("macOS arm64" below), the one platform the developer's Linux
 machine cannot build. It runs only when started by hand or on a push to a `macos/**` branch.
@@ -24,7 +30,7 @@ on 2026-11-02; they are in the workflow's history. Before a merge to `main`:
 |---|---|---|
 | Linux | `cmake --build build && build/hailstone_tests` (AGENTS.md "Build and test"), with `EQ_GAME_DIR` set when the change touches assets | every merge |
 | macOS arm64 | the macOS workflow (below): Apple Clang, `hailstone_tests` on GitHub's Apple Silicon runner | a change to `src/platform/`, the build files, or anything Apple Clang may treat differently; and every release |
-| Windows | MSVC, CI's old compiler, under Wine: `tools/docker/msvc_build.sh`, then `wine build-msvc/hailstone_tests.exe` ("MSVC under Wine" below) | a change to `src/platform/`, the build files, the Lua bridge (`app/lua_eq*`) or anything a compiler may treat differently; and every release |
+| Windows | MSVC, CI's old compiler, under Wine: `tools/docker/msvc_build.sh`, then `wine build-msvc/hailstone_tests.exe` ("MSVC under Wine" below) | a change to `src/platform/`, the build files, the Lua bridge (`app/lua_ui*`) or anything a compiler may treat differently; and every release |
 
 Releases are built the same way: Linux in the `hailstone-linux-build` container (Ubuntu 24.04, so the client runs
 on 24.04 and newer), Windows with MSVC under Wine ([docs/updater.md](Updater#making-a-release) "Making a release"). Run the sanitizer build
@@ -53,6 +59,7 @@ and Apple Clang: the portability rules in AGENTS.md still hold.
 | MSVC under Wine | Recorded vectors CSpellBookWnd::GetSpellMemTicksLeft: `calc_dex() + calc_int()` called INT first | the calls as separate statements, in the original's order; the other query calls an operator or argument list ordered too |
 | MSVC under Wine | "http_get: cancelled ends a transfer stalled waiting for the answer" takes about 21 s: Wine's WinHTTP does not end a synchronous call when another thread closes the request handle, as Windows does | not a client fault: under Wine the test's time is a doctest WARN, not a failure; the cancel still reports "cancelled". Only a run on Windows checks that the close ends the call at once |
 | MSVC under Wine | The build stops for good at `hailstone_engine.lib`: `lib.exe` never starts, and the wrapper waits on its output pipes. The archive command, with every engine object on it, passed the 32,767 characters a Windows command line holds | `CMAKE_NINJA_FORCE_RESPONSE_FILE` when building for Windows on another host: the objects go in a response file |
+| MSVC under Wine | 33 shared-cache, mapped-archive and animation tests: the cache never mapped, because `prepare_private_cache_directory` refused the folder it had just made. Wine reports every DACL with a full-access entry for LocalSystem (S-1-5-18) added, so the protected DACL that grants only the user looked shared | `platform/shared_file.cpp` accepts a LocalSystem entry beside the user's (SYSTEM passes file ACLs anyway); a Windows case in `shared_file_test.cpp` checks that a leaf granting Everyone is still refused. Wine also reports a DACL set on an existing folder from its Unix mode, so a test that needs one sets it when it creates the folder |
 | Linux, Windows | CI set-up only (SDL3 dev packages; the glslang asset name and executable name) | see the workflow |
 
 Behaviour is unchanged by all of these.
@@ -95,7 +102,7 @@ release and the Windows check use MSVC under Wine (below), and clang-cl warns ab
 
 CI's own compiler (MSVC 19.44 from Visual Studio 2022, as on the `windows-2022` runner) also runs on Linux, under
 Wine, with [msvc-wine](https://github.com/mstorsjo/msvc-wine). A crash or a warning that only MSVC's build shows can
-then be found without spending CI minutes: the Windows leg's `0xc0000409` in "eq API: bad arguments are Lua errors"
+then be found without spending CI minutes: the Windows leg's `0xc0000409` in "hs API: bad arguments are Lua errors"
 was found this way (`/EHs`, CMakeLists.txt). The download means accepting Microsoft's license. Everything runs in
 containers, so msvc-wine's scripts never run on the host:
 

@@ -21,6 +21,10 @@ hailstone/
                              by an update
   CHANGELOG.md               shipped: the release notes; the login screen's What's new shows this version's part
   ui/<pack>/                 UI packs (modern, gamepad), replaced by an update
+  ui-addons/<addon>/ui/<pack>/  UI add-ons' interfaces (docs/addons.md "UI packs"), the add-on manager's; an update
+                             never writes here
+  ui-data/<pack-id>/         player-owned shared presentation Lua modules; LoadData reads only the selected ID and
+                             approved base IDs. Updates and add-on removal leave these files for later reinstalls
   ui/settings/<pack>.txt     each UI pack's script settings shared by every character, and the window layout a
                              character starts from (no ui.ini, so not a pack: a build or update leaves it alone;
                              ui-settings/ before 2026-11, moved here at start-up by move_old_ui_settings)
@@ -35,6 +39,10 @@ hailstone/
                              pack.ini (what it was built with)
   tools/<name>/              tool add-ons, each a program of its own with its files (docs/addons.md "Tools"): the
                              add-on manager's alone, as nothing else is put there
+  upscalers/<name>/          upscaler add-ons, each a temporal upscaler (docs/addons.md "Upscalers"): <name>.so (.dll,
+                             .dylib) and the runtime it loads; display.upscaler = <name> loads it at the start, from
+                             a copy in cache/upscalers/. A build from source puts the example provider in
+                             upscalers/example/
   maps/                      the player's in-game maps for every server, maps/<dir>/ a maps directory (below)
   servers/<profile>/         one folder per saved server (core/server_profile.h); servers/.deleted/ the deleted ones
     server.ini               [Server] name, host, port, username, remember
@@ -70,7 +78,9 @@ hailstone/
   web/                       the in-game browser's data: web/<profile>/ one server's cookies and cache, cef.log
                              CEF's log (docs/browser.md)
   logs/hailstone.log         the log of this run, also on stdout; the earlier runs' are hailstone.1.log to .3.log;
-                             the viewers write viewer.log, a second client hailstone.<pid>.log
+                             the viewers write viewer.log, a second client hailstone.<pid>.log (removed at a later
+                             start, but for the newest 5 and those written in the last day). A run's file stops at
+                             100 MiB with a last line saying so; stdout and stderr still get every line
   logs/hailstone.lock        held while a client writes hailstone.log, so a second one writes its own (left behind
                              on Linux and macOS, where it is only locked; Windows deletes it at exit)
   logs/crash-<time>.txt      a crash's report (crash-<time>.reported.txt once bundled into bug-reports/)
@@ -84,11 +94,14 @@ hailstone/
                              scripts/<name>/ and plugins/<name>/
   update/                    the updater's downloads, the installed components' file lists, the files the last
                              update replaced (until the new version has started) and its journal (docs/updater.md)
-  cache/                     safe to delete while no client runs: cache/plugins/ holds the loaded plugins' copies, cache/pipelines.bin
+  cache/                     safe to delete while no client runs: cache/plugins/ holds the loaded plugins' copies,
+                             cache/upscalers/<name>-<key>/ the loaded upscaler's copy of its folder, cache/pipelines.bin
                              the compiled Vulkan pipelines, cache/navmesh/<server>/<zone>.navmesh the zones'
-                             navigation meshes (docs/navigation.md), cache/horizon/<server>/<zone>/<neighbour>.bin
-                             the neighbour zones' ground the land round a zone takes the shape of (docs/graphics.md
-                             "Neighbour zones"; the viewer's under cache/horizon/viewer/)
+                             navigation meshes (docs/navigation.md), cache/terrain/<server>/<zone>.bin the land's
+                             worn terrain round a zone (docs/graphics.md "Horizon hills"; the viewer's under
+                             cache/terrain/viewer/). Up to 0.7 the neighbour zones, the world atlas and the distant
+                             copies kept cache/horizon/, cache/atlas/ and cache/proxies/ here; nothing reads them
+                             now, and they are not removed (delete them by hand, or the whole cache/)
     assets/v1/pfs/           the shared asset cache, when on ("Shared archive memory" below)
 ```
 
@@ -178,6 +191,11 @@ experiment that shares GPU textures is in [graphics.md](Graphics#shared-gpu-text
 
 ### A character's settings
 
+The modern UI's tracked quest IDs, tracker visibility and per-quest collapsed state, journal category and section
+are also kept in the character's `ui-modern.txt` (`tasks.tracked.*`, `tasks.tracker.*`, `tasks.category` and
+`tasks.section.*`). These quest preferences do not fall back to another character's shared settings and are not
+copied by Copy layout. The tracker's position, size and lock are ordinary `hud.*` character layout keys.
+
 From the entry into the world until it leaves (camp, logout, a lost connection), a character plays with its own
 client settings: `servers/<profile>/characters/<world>/<character>/hailstone.ini` (`Config::attach_character`,
 `ClientApp::use_character_settings`). The first time a character enters, that file is made from `hailstone.ini`'s keys
@@ -189,9 +207,10 @@ takes `hailstone.ini`'s settings again and applies them.
 Some keys stay in `hailstone.ini` whoever plays (`Config::is_shared_key`): the client's own (`assets.*`, `addons.*`,
 `update.*`, `news.*`, `browser.*`, `plugins.*`, `scripts.*`), the login screen's (`login.*`, `audio.pregame_music`),
 the window's place and mode (`window.*`, `display.window_mode`, `display.resolution`: one window, so it does not jump
-when a character enters), and what is taken only at start (`display.msaa`, `ui.name`, `ui.scale`, `ui.cpp_windows`,
+when a character enters), and what is taken only at start (`display.msaa`, `display.upscaler`, `ui.name`, `ui.scale`, `ui.cpp_windows`,
 `ui.dev_windows`, `ui.perf_*`, `game.fixed_step`, `audio.enabled`, `audio.soundfont`, `audio.mix_ahead`,
-`nav.threads`, `nav.prebuild`). The UI packs' script settings (`ui/settings/<pack>.txt`) stay shared too; the window
+`nav.threads`, `nav.prebuild`). A shared key a character's file still holds from before it was shared (a
+`display.upscaler` saved per character) moves into `hailstone.ini` when the character enters, if that has none. The UI packs' script settings (`ui/settings/<pack>.txt`) stay shared too; the window
 layout was the character's already (`ui-<pack>.txt`).
 
 Scripts and plugins are also looked for in the install's own `scripts/` and `plugins/` when the data folder is
@@ -407,7 +426,7 @@ the spell and item icons, the game menu and the spell particles (`ClientApp::rel
 files as they load.
 
 The server list shows each world's name and whether it can be joined, never its player count: no UI pack is given
-the count (`eq.ServerSelect`). A test login's transient profile keeps a `worlds.ini` (the worlds listed last) as
+the count (`hs.ServerSelect`). A test login's transient profile keeps a `worlds.ini` (the worlds listed last) as
 well, without a `server.ini`, so it stays out of the list.
 
 Delete moves the server's folder to `servers/.deleted/<id>-<date>-<time>/` in one rename: nothing is half deleted
@@ -429,7 +448,7 @@ formats:
 | File | What |
 |---|---|
 | `UI.ini` | window places and the chat windows |
-| `hotbuttons.ini` | hot buttons and socials |
+| `hotbuttons.ini` | the original's character ini (`<name>_<server>.ini`): hot buttons and socials, and the blocked buff lists (`[BlockedSpells]` `BlockedSpellID0..29`, `[BlockedPetSpells]` `BlockedPetSpellID0..29`, -1 for an empty slot), sent to the server at each zone-in |
 | `BZR.ini` | trader prices |
 | `AddressBook.txt` | the mail address book |
 | `IgnoreList.txt` | the mail ignore list (the address book's Ignore button), the same format |
@@ -463,7 +482,7 @@ checked out (`--component nms`, `--component projecttriune`). A release includes
 replaces only the shipped parts (the binary, `shaders/`, the shipped UI packs ...); the player's files beside them stay. The updater
 ([docs/updater.md](Updater)) installs a release the same way, from zips that hold only the shipped parts, and refuses any
 package that would write one of the player's files or folders (`app::is_player_path`: `hailstone.ini`, `servers/`,
-`logs/`, `maps/`, `scripts/`, `textures/`, `ui/settings/`, `ui/loadingbackgrounds/` ...). A folder that has a
+`logs/`, `maps/`, `scripts/`, `textures/`, `ui-data/`, `ui-addons/`, `ui/settings/`, `ui/loadingbackgrounds/` ...). A folder that has a
 CMakeCache.txt beside it (a dev build's `build/hailstone/`) never updates itself.
 
 CI builds nothing but macOS ([docs/ci.md](CI-and-Local-Builds)); a release's folder is installed and packed locally, the macOS one from
@@ -478,6 +497,9 @@ Every start makes the data folder and its empty folders when they are missing (`
 maps go without reading this. Folders and files already there are left alone; a folder that cannot be made (a file
 of that name is in the way, or the disk refuses) is named in the log, and the start goes on. Each writer still makes
 its own folder before it writes, so deleting one while Hailstone runs is harmless.
+
+A new install's graphics settings are fitted to the computer before they are first read: the GPU and CPU are
+sorted into a tier whose settings go into `hailstone.ini` ([docs/graphics.md](Graphics#detected-settings) "Detected settings").
 
 Older builds kept their settings in a per-user folder (`~/.config/hailstone`, earlier `~/.config/nms-client`).
 Hailstone no longer reads it or copies anything from it: a new Hailstone folder starts empty. That old folder can be
@@ -516,7 +538,7 @@ trace needs (`MiniDumpFilterMemory`), so no bytes a frame copied either; the loc
 client itself is on the heap, and the password leaves its fields (overwritten) once the login server has taken it: a
 saved one is read from the keyring again when the login screen comes back. The log itself is flushed line by line, so it holds the rest. A stack overflow is reported
 on the main thread and on the threads that make a `CrashStack` (the network session's, the sound loader's, navigation's,
-the add-on manager's, the updater's, the neighbour zones' and the appearances' workers, `core/latest_jobs.h`). After
+the add-on manager's, the updater's and the appearances' workers, `core/latest_jobs.h`). After
 the report the handler that was there before runs: the default one (a core dump, the crash exit status), a sanitizer's
 report, or on Windows the C++ runtime's, which turns an uncaught C++ exception into `std::terminate` so its message is
 in the report.
