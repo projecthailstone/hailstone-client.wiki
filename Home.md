@@ -69,6 +69,5 @@ These pages are built from the repository's `docs/` folder by `tools/sync_wiki.p
 - [Static analysis](Static-Analysis)
 - [The wiki](Wiki)
 - [External resources for Hailstone](Research-External-Resources)
-- [Plugin interface v2: what the NMS module touches (phase 0)](Research-Plugin-v2-Inventory)
 - [Shared asset memory](Research-Shared-Asset-Memory)
 - [Shared GPU memory](Research-Shared-GPU-Memory)
