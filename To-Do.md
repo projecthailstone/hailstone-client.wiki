@@ -57,7 +57,7 @@ The steps are in [`docs/plan.md`](Plan#road-to-10) "Road to 1.0". This section m
 - [ ] Play it and fix what it finds.
 - [ ] Shadow step (SPA 379): the zone collision `land_spell` needs ("Combat and spells").
 - [ ] The collision radius, too wide for doorways ("Movement").
-- [ ] Leaving an adventure clears the window ("Adventures").
+- [ ] Verify leave and follow-up requests in live play ("Adventures").
 - [ ] UCS reconnection and a wrong chat key ("Items and commerce").
 
 ### 0.11, real estate
@@ -153,6 +153,11 @@ Server-dependent systems stock EQEmu never sends keep their live checks open pas
 
 ### Modular interfaces
 
+- [x] **Client-owned map overlays** (`hs.UI.map.RegisterOverlay`, [docs/ui-api.md](UI-API#map-overlays) "Map overlays"): an add-on draws on
+  the zone map and the minimap whichever copy of `map.lua`/`minimap.lua` draws the view, by priority and registration
+  order, retired with its source.
+- [ ] Live acceptance in both packs, and moving qol's target line onto the overlay API, after which qol keeps no
+  `map.lua` copy of its own.
 - [x] Generic owner-scoped method hooks with explicit exposure policies and protected callbacks.
 
 - [x] Generic owner-scoped world nameplate canvas, bounded drawing and measurements, whole-caption claims, guarded physical clicks, automatic Lua addon activation and color widgets.
@@ -172,9 +177,8 @@ Server-dependent systems stock EQEmu never sends keep their live checks open pas
   - Request, accept/decline, zone in, objective updates, finish, leave and cross-zone refresh.
   - Confirm stats, leaderboard standings and physical controller operation.
   - Remaining protocol ambiguity is in unknowns.md.
-- [ ] **Leaving an adventure.**
-  - Stock EQEmu sends nothing after a granted leave, so the window stays on the adventure until zoning.
-  - Settle what RoF2 shows (unknowns.md) and clear the window to match.
+- [x] **Clear completed and abandoned assignments.**
+  - Mock coverage includes finished-instance snapshots, leave acknowledgements, denial, and retry after a missing reply.
 
 ### Fellowships
 
@@ -196,6 +200,7 @@ Server-dependent systems stock EQEmu never sends keep their live checks open pas
   - Open: anonymous and roleplaying friends, a comparison with RoF2.
 
 ### Combat and spells (do first)
+- [ ] **Target and pet window buff slot limit.** Check the original's against the 97 the client keeps (`net::kMaxSpawnBuffSlots`, [docs/unknowns.md](Known-Gaps)).
 - [x] **Cure counters over multiple effect slots of one buff.**
   - A cure spends against that buff's whole local counter pool and caps it at zero, leaving removal to the server's fade.
   - Surplus is not carried to later buffs, as in RoF2. Tests: `tests/cure_counters_test.cpp`.
@@ -211,6 +216,8 @@ Server-dependent systems stock EQEmu never sends keep their live checks open pas
   - Received bonus items feed local stats/effects; they retire on deactivation, selection changes, opt-out and context changes.
   - Guild benefit controls enforce received permissions; guild platinum donations wait for matching replies.
   - The full tribute workflow not checked live.
+  - Donate is not refused for an item worth no favour or a bag that holds anything, as the original's
+    CheckItemDonatable @0x785de0 and UpdateDonateButton @0x785f40 do (eqstr 3382, 3462).
 - [x] **Raid leadership controls and leadership hotkey creation in both UI packs.**
   - Correct trainable ability identities, delegate/mark sync, lifecycle cleanup.
   - Active leadership bonuses in local stats; raid invitations from expedition/shared-task rosters.
@@ -222,6 +229,8 @@ Server-dependent systems stock EQEmu never sends keep their live checks open pas
   - Accept expedition/shared-task roster invitations with real players and a controller.
 - [x] Extended chat channels 57..107 and user colours 355..408 for servers that send a later client's chat colours (a Hailstone extension; stock routing and colours unchanged; [docs/mechanics.md](Mechanics#extended-chat-routing) "Extended chat routing").
 - [x] Missiles: a despawned source or target handled as DeleteMyMissiles; flying through walls with a target is the original's behaviour (60b1934). Not tested live (no archer).
+- [x] Archery's held models: the bow in the left hand from the shot until the next melee swing, with OP_WearChange (DoAttack @0x5a5000, DoRangedAttack @0x5a4920, SetHeldModel @0x5923f0). Not checked live.
+- [ ] SetHeldModel's local special cases are not ported on any path: a range item named IT159*, IT10758* or IT10742* shown in an empty hand (sent as 0x9f, 0x2a06, 0x29f6), and IT36 shown as IT13 while spawn +0xa2 is set.
 - [x] **Valid spell missiles.**
   - Spell lifetime, launch and ending stages, stationary area contact, source physics clock, spell 859 local presentation. Not checked live.
   - Invalid or absent spell ids still end immediately.
@@ -232,6 +241,7 @@ Server-dependent systems stock EQEmu never sends keep their live checks open pas
 - [ ] **Spell particles: two open questions** (unknowns.md).
   - Whether an actor's world matrix rows carry its scale (normalised here).
   - What makes a floor-flag actor emitter again as the actor moves (kept on the actor here).
+- [x] Read spell IDs beyond RoF2's ceiling and show generated item spell descriptions when authored text is absent. The stock and extended zone-entry paths have mock-server coverage.
 - [x] Linked spell timers and discipline timers from the player profile.
 - [x] Combat Abilities: active discipline duration gauge 26 and seconds display in both UIs, icon cancellation (live acceptance open).
 - [x] **Combat Abilities: red reuse overlays and seconds in both UIs.** Shared timer groups stay marked even when the wait exceeds an ability's own recast, discipline hot buttons included. Live acceptance open.
@@ -256,6 +266,11 @@ Server-dependent systems stock EQEmu never sends keep their live checks open pas
   - A second `/discipline` right after `/stopdisc` is not refused by the client (NMS disc timer map or a missing server timer packet).
   - The reuse list is empty after zone-in until the server sends timers.
 
+- [x] **Struck down by the gods (OP_GMKill):** the named player's client sets its HP to -10000 after the line and the wave, as the original's case at 0x4c8a23 does ([docs/mechanics.md](Mechanics)). Unit-tested; not seen live.
+- [ ] OP_GMKill on a player already hovering dead: the original clears the RespawnTimer, which stops the respawn window's auto-select and lets transactions through; Hailstone's hover state has no separate RespawnTimer ([docs/mechanics.md](Mechanics)).
+
+- [ ] **The target keys' distance and the PC / corpse cycles' sight test** (game/targeting.h). The original's scene query (CSceneGraph +0x98 @0x100690f0) compares the squared horizontal distance with the squared range and orders by it, and drops hidden spawns in all three modes; the client uses 3D distance and tests sight for the NPC cycle only.
+
 ### Movement
 - [x] **Server flymodes.** The local player takes the spawn record's flymode and `SpawnAppearance` 19 (all six modes) and keeps them until the effect cache is rebuilt, when `UpdateLevitationState`'s rules apply again ([docs/mechanics.md](Mechanics) "fly mode"). Seen live 2026-11-18.
 - [x] **The game rules on a 60 Hz game clock** (`game.fixed_step`, [docs/mechanics.md](Mechanics) "Frame rate"): movement, other spawns, missiles, weather and fog steps, the frame-gated timers; the camera drawn between steps.
@@ -276,6 +291,10 @@ Server-dependent systems stock EQEmu never sends keep their live checks open pas
 - [x] Lifts carry riders (checked live on the Paineel lift).
 - [x] Teleport doors (a Bazaar IT78 door, the PoK books' type, checked live).
 - [x] Touch-activated switches: PlayerClient::TouchingSwitch ported, traps checked live (f500930).
+- [ ] **Switch clicks while riding.** `EQSwitch::UseSwitch` (0x511d70) puts `pinstControlledPlayer` in place of the
+  local player whenever they differ: the mount while riding as well as an Eye. It measures the reach from that
+  spawn with its Height and sends its spawn ID in OP_ClickDoor. Hailstone does this for an Eye only and still
+  measures from the rider on a mount.
 - [x] **Boats, as our own design** ([docs/mechanics.md](Mechanics#boats) "Boats"): hull floors and walls, smoothed boat motion, other riders, zone-in onto a deck, climbing aboard, sailing a small boat at the helm. Checked live in Butcherblock and OOT.
 - [x] **Boats with a live asset folder: not the client's job.** The classic boat models (LAUNCH etc.) are only in RoF2's per-zone `_chr` archives, which live dropped; a server that wants them supplies them in its `client_files/` (user's decision, 2026-10-29).
 - [x] **Boats: decks, animation, helm and rails** (tests/boats_test.cpp).
@@ -293,13 +312,14 @@ Server-dependent systems stock EQEmu never sends keep their live checks open pas
 - [x] **The live folder's revamped bazaar, lavastorm and highpasshold load** when the server's safe point (OP_NewZone) stands on their floor (game/revamped_zone.h).
   - Covers PEQ's Bazaar and Lava Storm version 1 (expansion 9 on) and its only High Pass Hold row.
   - Version 0's safe points have no floor there, so those stay refused.
-- [ ] **Arena and Nektulos with a live folder** (unknowns.md, Movement and collision). Its arena.s3d and nektulos.s3d win over the revamped .eqg, but PEQ's Arena (its only row) and Nektulos version 1 (expansion 10 on) run the revamp: their spawns stand on the live .eqg.
+- [x] **Arena and Nektulos with a live folder** (unknowns.md, Movement and collision). Its arena.s3d and nektulos.s3d won over the revamped .eqg, but PEQ's Arena (its only row) and Nektulos version 1 (expansion 10 on) run the revamp. The server's safe point now picks between the two files, as it does for the revamps with no .s3d.
 - [x] **IVM's animation** (race 127/600, the enchanter pet; game::animation_source). It has no named clips; GetAlternateAnimTag @0x406a60 maps its wood-elf prefix group to ELM, so it plays ELM's clips and holds its weapons as an elf does.
 - [ ] IVM's click volume: whether the original's click meets its masked body mesh, a sphere or only its held items (unknowns.md, Characters and models).
 - [x] WLD 0x2C meshes ([docs/formats/wld.md](Format-WLD#0x2c-mesh) "0x2C mesh"): read into a MeshDef, centre added, so the Fiery Avenger (IT62) shows its blade, not only its flames, and Erud's Crossing's ghost ship its hull; a 0x2C body that can draw nothing (IVM's) is dropped.
 - [ ] The 0x2C loader in EQGraphicsDX9.dll: the fields read past and the polygon flags word (unknowns.md, World rendering).
 
 ### Items and commerce
+- [ ] **A bag sub-slot past the bag's own BagSlots.** Settle what the original does with an item placed there ([docs/unknowns.md](Known-Gaps#items-inventory-and-commerce) "Items, inventory and commerce"); `game::Inventory` keeps it for now.
 - [x] Evolving-item Final Result inspection: native action-4 request, ordinary read-only item reply, received progress updates and a focusable gamepad action.
 - [ ] **Evolving-item live acceptance.**
   - Inspect Final Result from owned and linked items.
@@ -382,6 +402,9 @@ Server-dependent systems stock EQEmu never sends keep their live checks open pas
 - [ ] Whether the original checks the address a SessionResponse comes from (the client takes any with its connect code, as multi-homed EQEmu hosts need; unknowns.md).
 - [ ] eqhost.txt: the port the original uses for a `Host` without one, and reading the `Host1`.. fallback entries eqmain's `LoginClient::ReadHosts` reads (unknowns.md).
 - [ ] The original CRT's atol on a number out of range: wrap or saturate (`/split`, `game::cmd_atol`; unknowns.md).
+- [x] What OP_MobRename's handler sends after a rename, and when (0x4c9a6b): 0x2b8e alone, for the own spawn, while the server list window is up. Hailstone has no such window and sends nothing.
+- [x] The player's own rename: the character name change (0x4d5a10). The connection's character name and the profile's take the new name, so every reader follows it.
+- [ ] OP_LevelAppearance's flag-on emitter takes the actor's turn (vf126 @0x1003a950; unknowns.md). It takes the world's axes.
 
 ### Real estate (player housing, guild halls)
 - [x] The packets, the manager (catalog, records, access, item rows, owned lists, areas, placed objects, occupancy), result messages, upkeep time left.
@@ -534,6 +557,9 @@ Fog, weather, sky, EQG surfaces, lighting and spell particles are a look-and-fee
 - [x] The repository (or a public one for releases) has to be public: GitHub answers 404 to the client for a private one's releases. Public from 0.5.0-beta (AGENTS.md "Git workflow").
 - [x] A release key (`hailstone_sign keygen`, the public half in `update-key.pub`); builds without it have no updates.
 - [ ] The updater on Windows: WinHTTP and the install's renames of the running `hailstone.exe` and its DLLs (compiles; not run).
+- [ ] Windows: a power cut between moving the running `hailstone.exe` into `previous/` and moving the new one in leaves no program ([docs/updater.md](Updater#limits-and-open-points) "Limits and open points"). Linux and macOS keep the old file until the new one replaces it in one rename (hard link into `previous/`); Windows cannot replace a running program's file, so an order without that moment is still to find (a launcher stub, or a staged name the next start swaps in).
+- [x] The box set's other windows (`--box-child`) have no updater and fetch no add-ons: only the first window downloads and installs (tests/updater_test.cpp).
+- [ ] A lock between Hailstone windows the client did not start (two copies opened by hand): each still has its own updater and add-on manager on the same `download/` and `addons/` files.
 - [ ] A release job in CI (packages, manifest, signature, upload).
 - [x] **macOS arm64 releases:** a plain folder like Linux's with MoltenVK beside the binary; built, tested and signed ad hoc by the macOS workflow ([docs/ci.md](CI-and-Local-Builds#macos-arm64) "macOS arm64"), packed and signed into the manifest locally. No Developer ID or notarization, by choice: players clear the quarantine (README.md).
 - [ ] **macOS on a Mac.** Only the build and headless tests have run.
@@ -576,7 +602,7 @@ Fog, weather, sky, EQG surfaces, lighting and spell particles are a look-and-fee
 - [x] **Spawn searches follow MacroQuest's words and matching rules** (`mq/spawn_search.h`): spawn types, pets, 3D radius, named test, group, raid, guild, xtarget, light, player state.
 - [x] **The alerts key** (CMD_HISTORIC_ALERTS, __ExecuteCmd case 168) toggles AlertHistoryWnd in both packs; listed with its Shift+H default. Seen live in the Modern pack.
 - [ ] **MacroQuest's alert lists:** `/alert`, and the spawn search's `alert`, `noalert`, `nearalert`, `notnearalert`. None kept yet, so those words act as with an empty list.
-- [ ] **The spawn search's `next` / `prev`: accepted and ignored.** MacroQuest's `/target next` cycles from the current target through the matching spawns.
+- [x] **The spawn search's `next` / `prev`** walk `/target`'s matches from the current target, nearest first; MQ measures from the old target and sorts by flat distance ([docs/plugins.md](Plugins-and-Scripts)).
 - [x] **`mq.event` patterns match as MacroQuest's Lua events do (Blech)** (`mq/event_pattern.h`).
   - Case-insensitive; every `#...#` up to the first place the next literal is.
   - `#name#`, `|${...}|`, `##` / `||`; arguments by number with gaps.
@@ -604,9 +630,10 @@ Fog, weather, sky, EQG surfaces, lighting and spell particles are a look-and-fee
 
 ## 3. UI
 
-- [ ] Trace and fix the upstream gamepad all-pack smoke test's cursor-extent assertion with ImGui debug checks enabled ([docs/unknowns.md](Known-Gaps#ui) "UI").
+- [x] Trace and fix the upstream gamepad all-pack smoke test's cursor-extent assertion with ImGui debug checks enabled ([docs/unknowns.md](Known-Gaps#ui) "UI").
 
 - [x] **Group role controls in both packs.** Right-click member names or the player's own name (Y on a gamepad Group window row); server-confirmed role icons in the Group and Player windows; leader-only Main Tank / Main Assist / Puller changes, mercenaries restricted to tank. Not checked live.
+- [ ] Check RoF2 group targeting after a member dies, including when several of their corpses are in the zone ([docs/unknowns.md](Known-Gaps#ui) "UI").
 - [x] **AA names missing from dbstr_us.txt** (a live folder's renumbered titles, gaps in a server's export). The windows show the spell's name, else "Ability <group>" (GameConnection::aa_display_name); plugins and /alternateadv keep the raw title. Seen live.
 - [x] Modern AA window: aligned headers and rows at the dialog's scale, current-frame column bounds, saved column resizing, clipped cells and Reset columns (live acceptance pending).
 - [x] **Hover respawn:** availability validated; same-zone player identity, placement and resources recovered; resurrection confirmation, server timeout and disconnect handled. Live acceptance open.
@@ -745,12 +772,21 @@ Fog, weather, sky, EQG surfaces, lighting and spell particles are a look-and-fee
   - Open: zoning in, the leader printed "<name> joined the raid." for each of the 17 members ([docs/unknowns.md](Known-Gaps)).
 - [x] **Gamepad pack: the window under a closed one takes the pad back.** Two windows asking for the pad in one frame kept only the last request; every request is kept now. Checked live 2026-10-31.
 - [x] Melee sounds (the cues fire with the right waves; not listened to).
+- [ ] **The six RoF2 sound triggers added together:** an item moved by a click (0x92), bags and containers
+  (0x85/0x86/0x91), an adventure's loss and win (0x8c/0x8d), a quest reward (0x8d), struck down by the gods (0x8f),
+  water in and out (0x64/0x63). Each cue and its condition is unit-tested, the water path end to end through
+  `app::PlayerMovement`; none listened to live.
+- [ ] **The bank window's opening sound.** The Individual Sounds window has a volume for bags opened in a bank slot (`audio.open_bank`), not for the bank window itself, because no sound for that is known ([docs/unknowns.md](Known-Gaps) "The sound of the bank window opening").
+  - Open: trace the original opening the bank window with sound on; if it plays one, give it that volume (`app::wave_cue_group`).
+  - Until then a bag in a slot that is not a bank slot opens at the ordinary bag volume (`in_bank_slot`, app/lua_ui_items.cpp).
 - [x] **Augment appearance-slot gating.** With game feature 0x15 on (the client's setting for EQEmu accounts) a type-21 ornament into a type-21 socket is not refused; seen live 2026-10-31 (stored in `inventory.augment_six`). The refusal with the feature off is unit-tested only ([docs/unknowns.md](Known-Gaps)).
 - [ ] **A server's class names in a live session** (`set_class_name`, [docs/plugins.md](Plugins-and-Scripts#class-names) "Class names"). Unit, plugin and script tests only.
   - A plugin that names classes on its server's hello, then every window that names a class (both UI packs).
   - `/who`; camping to character select and back.
   - Logging in to another server with the plugin still loaded (the names must go).
   - Open: the stock-layout windows' own class labels (the XML's "WAR" check box labels in the group search and looking-for-guild windows) keep the stock names.
+- [ ] **Ground objects made only of passable triangles are clicked by them** (as the Plane of Fire orb door is).
+  Unit-tested only; open: a live dropped item or ground spawn whose model has no solid triangle.
 - [ ] OP_Weblink from a quest's `SendWebLink`, `/url` from a script, and the browser window (`/web`), in a live session (unit and window tests only).
 
 - [ ] **Idle appearances freed during a zone** (render/look_eviction.h, five minutes unworn). The rule is unit-tested; the renderer side was only built.

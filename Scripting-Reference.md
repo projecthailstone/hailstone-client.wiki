@@ -176,12 +176,13 @@ the clean name.
 | `Buff[n\|name]` | `buff` | the nth buff, or one by name (exact first, else a part of it; `=name` exact only). With no index, the count |
 | `MyBuff[n\|name]` | `buff` | the same, counting only buffs the player cast |
 | `BuffDuration[n\|name]`, `MyBuffDuration[n\|name]` | `timestamp` | time left on that buff |
-| `Mezzed`, `Charmed`, `Feared`, `Rooted`, `Snared`, `Slowed` | `buff` | the buff that puts it in that state; NULL when none does (below) |
+| `Mezzed`, `Charmed`, `Feared`, `Rooted`, `Snared`, `Slowed`, `Poisoned`, `Diseased`, `Cursed`, `Corrupted` | `buff` | the buff that puts it in that state; NULL when none does (below) |
 
 A spawn's buffs are the player's own, or the target's as OP_TargetBuffs gave them. Stock EQEmu sends those only to
 GMs, players with the Inspect Buffs AA or leadership, or when its `AlwaysSendTargetsBuffs` rule is on. Check
 `BuffsPopulated` first. The states use the buff's spell effects (EQEmu's spdat.h): `Mezzed` SPA 31, `Charmed` 22,
-`Feared` 23, `Rooted` 99, `Snared` SPA 3 with a negative value, `Slowed` SPA 11 below 100%.
+`Feared` 23, `Rooted` 99, `Snared` SPA 3 with a negative value, `Slowed` SPA 11 below 100%. `Poisoned`, `Diseased`,
+`Cursed` and `Corrupted` are a buff with poison (SPA 36), disease (35), curse (116) or corruption (369) counters.
 
 ### character
 
@@ -373,8 +374,9 @@ matches are sorted nearest first. Any word that is not a keyword is part of the 
 | `gm`, `trader`, `buyer`, `afk`, `lfg`, `linkdead` | spawns with that flag |
 | a name, `=Name` or `exact` | a part of the name (not case sensitive); `=` or `exact` asks for the whole name |
 
-`next`, `prev` and `los` are accepted and ignored for now. MQ's alert list words (`alert N`, `noalert N`, ...) are
-skipped, because there are no alert lists.
+`next` and `prev` direct `/target` to the match after or before the current target, nearest first; `los` uses the
+client's line of sight. MQ's alert list words (`alert N`, `noalert N`, ...) are skipped, because there are no alert
+lists.
 
 ## Inventory slots
 
@@ -404,7 +406,7 @@ them. These commands come from MacroQuest rather than the game:
 | Command | What |
 |---|---|
 | `/echo text` | a line in the chat window |
-| `/target id N` \| `clear` \| `mycorpse` \| a search | targets |
+| `/target id N` \| `clear` \| `mycorpse` \| `myself` \| a search | targets (nothing, or `myself`: you) |
 | `/face` [target] \| `id N` \| `heading H` \| `loc y,x` \| a search [`fast`] | turns to face |
 | `/keypress <command> [hold\|release]` | presses a key command by the game's name: `forward`, `jump`, `hot1_1`, ... |
 | `/squelch <cmd>` | runs the command without its chat output |
@@ -607,8 +609,9 @@ to take MQ's argument and return order:
 - `ImGui.Begin(name, open, flags)` returns `still_open, visible` when `open` is given, else `visible`.
 - `ImGui.Text`, `TextWrapped`, `TextDisabled` and `BulletText` take `(fmt, ...)` and string.format it.
 - `ImGui.TextColored` takes `(r, g, b, a, fmt, ...)` or `(ImVec4, fmt, ...)`.
-- `ImGui.Button(label, w, h | ImVec2)`, `ImGui.SetNextWindowSize(w, h, cond | ImVec2, cond)` and
-  `ImGui.SetNextWindowPos(x, y, cond | ImVec2, cond)`.
+- `ImGui.Button(label, w, h | ImVec2)`, `ImGui.SetNextWindowSize(w, h, cond | ImVec2, cond)`,
+  `ImGui.SetNextWindowPos(x, y, cond | ImVec2, cond)` and
+  `ImGui.SetNextWindowSizeConstraints(min_w, min_h, max_w, max_h | ImVec2 min, ImVec2 max)`.
 - Globals: `ImVec2(x, y)` and `ImVec4(x, y, z, w)` (plain tables), plus `ImGuiWindowFlags`, `ImGuiCond`, `ImGuiCol`,
   `ImGuiStyleVar`, `ImGuiTableFlags`, `ImGuiTableColumnFlags`, `ImGuiInputTextFlags`, `ImGuiComboFlags`,
   `ImGuiSelectableFlags`, `ImGuiMouseButton` (= ui.Mouse) and `ImGuiHoveredFlags`. There are no aliases for
@@ -643,6 +646,7 @@ rectangle (`u0, v0, u1, v1`).
 | BeginChild | (id [, w, h [, border [, flags]]]) → bool | Call `EndChild` whatever it returns |
 | EndChild | () → — | Ends the child the script's last `BeginChild` began; any other EndChild does nothing |
 | SetNextWindowSize | (w, h [, cond=FirstUseEver]) → — | |
+| SetNextWindowSizeConstraints | (minW, minH, maxW, maxH) → — | Bounds for the next window, including axes sized to their contents |
 | SetNextWindowPos | (x, y [, cond=FirstUseEver]) → — | |
 | SetNextWindowBgAlpha | (a) → — | |
 | SetNextWindowCollapsed | (collapsed [, cond=Always]) → — | |
@@ -880,6 +884,7 @@ plus `cooldown` (0..1 of the recast left) on the slot readers while a recast run
 | Option | (name) → int\|nil | Client option value (ui/<pack>/options.lua) | — |
 | SetOption | (name, int) → — | Change, apply and save a client option | commands |
 | OptionChoices | (name) → {string} | Choices the client lists for an option (e.g. "resolution") | — |
+| PlaySoundTest | (name) → bool | Plays one of the Individual Sounds options (`own_footsteps`, `pet_footsteps`, `other_footsteps`, `open_bag`, `open_bank`, `money`, `thunder`, `equip`, `creature_ambient`) once at its volume; false for another name | — |
 | UiIni | (section, key) → string\|nil | Character UI ini value (over defaults.ini) | — |
 | SetUiIni | (section, key, value) → — | Write and save a UI ini value | commands |
 | CoolDownColor | () → r, g, b, a | Colour of cool-down rectangles (user colour 0x15f, alpha 0x40) | — |
@@ -972,7 +977,7 @@ send a request. `OpenTask` changes the journal selection and visibility, not tas
 | HotButtonFace | (name, child) → {color={r,g,b}, lua, running, enabled, cooldown, overlay, tooltip} \| nil | A social's face extras | — |
 | HotButtonChecked | (name, child) → bool | Drawn pressed (a pet command that is on) | — |
 | HotButtonState | (name, child [, y0, y1]) → {checked, left, cooldown, top, color, tint} \| nil | Check and cool-down state | — |
-| HotButtonInfo | (name, child [, into [, y0, y1]]) → t | HotButton + Face + State in one table (kind, label, tex…, social, color, lua, running, enabled, faceCooldown, overlay, tooltip, state, checked, left, cooldown, top, tint, iconAlpha). `into` as GemInfo's | — |
+| HotButtonInfo | (name, child [, into [, y0, y1]]) → t | HotButton + Face + State in one table (kind, label, tex…, social, color, lua, running, enabled, faceCooldown, overlay, tooltip, state, checked, left, cooldown, top, tint, iconAlpha). `stackCount` is the carried total for a stackable item link, the current stack for an inventory-slot shortcut, or nil. `into` as GemInfo's | — |
 | ClickHotButton | (name, child [, "left"\|"right"\|"rightheld" [, x, y]]) → ok | Use the button, or open its menu (at x, y) | actions |
 | PickUp | (window, child [, row]) → ok | Drag from a child: its hotbutton goes on the cursor | actions |
 | PressButtonFrom | (window, child [, row]) → ok | Run the hotbutton a drag would make (a pad's "use"). Not for hot bars | actions |
@@ -1021,7 +1026,7 @@ send a request. `OpenTask` changes the journal selection and visibility, not tas
 | CascadeClick | (menu, item) → — | Click an item (1-based) | actions |
 | CascadeHover | (menu, item) → — | Hover an item | — |
 | CascadeClose | () → — | Close the cascade | — |
-| GameMenus | ([scale]) → {{x,y,w,h, rows={{text,r,g,b,check,enabled,separator,submenu}}}} | Open context menus | — |
+| GameMenus | ([scale [, width [, row_height [, separator_height]]]]) → {{x,y,w,h, rows={{text,r,g,b,check,enabled,separator,submenu}}}} | Open context menus. Optional pixel dimensions override the scaled text width and row sizes for fixed-size packs. | — |
 | GameMenuClick | (menu, row) → — | Menu 1-based, row 0-based | actions |
 | GameMenuHover | (menu, row) → — | Hover a row | — |
 | GameMenuClose | () → — | Close the menus | — |
@@ -1106,7 +1111,7 @@ achievement and reward-selection APIs.
 | Function | Args → returns | What | Cap |
 |---|---|---|---|
 | SpellBook | () → {{slot, id, name, icon, level, mana, endurance, castTime, recastTime, recoveryTime, range, aeRange, duration, beneficial, targetType, skill, skillName, category, categoryName, subcategory, subcategoryName, resist, gem}} | Every scribed spell | — |
-| SpellBookState | () → {open, sitting, gems, usableGems, memorizing={gem,spell}, settingSet, scribing, cursorSpell, holdingItem, swapSlot} | Book state | — |
+| SpellBookState | () → {open, sitting, sittingOrMounted, gems, usableGems, memorizing={gem,spell}, settingSet, scribing, cursorSpell, holdingScroll, swapSlot} | Book state. `sittingOrMounted` reports whether the posture permits memorizing or scribing. | — |
 | SpellIcon | (icon) → tex,u0,v0,u1,v1 \| nil | Spell icon cell | — |
 | SpellBookClick | (slot) → ok | Stock book click: scribe, or spell to cursor | actions |
 | SpellBookSwap | (slot) → — | Quick right click: pick up or swap book slots | actions |
@@ -1137,7 +1142,7 @@ achievement and reward-selection APIs.
 | ChatWindows | ([into]) → {{slot, title, windowTitle, main, tells, tab, select, tellsIn, tabs={{slot, title, unread, tell, scrollbar, flash, flashColor, highlighted}}}} | Shown chat windows. `into` is refilled in place (its records are reused at the next call) | — |
 | ChatText | (slot [, version [, names [, stamps [, incremental]]]]) → version [, lines [, reset, count]] | STML lines of the tab that is up. The incremental form gives only the new lines | — |
 | ChatInfo | (slot) → font, active, default, scrollbar, here | Tab font, active, default channel, scrollbar, Always Chat Here | — |
-| ChatSubmit | (slot, text) → — | Send a typed line (goes through the command filter, so the caller's caps apply) | — |
+| ChatSubmit | (slot, text) → — | Send a typed line (goes through the command filter, so the caller's caps apply). Plugin code's line stays out of the input history and does not activate the window | — |
 | ChatTakeFocus | (slot [, typed]) → text, replace \| nil | Text for the input when a chat key fires (Link All too). Nil to plugin code | — |
 | ChatHistory | (slot, older) → text\|nil | Step through lines sent before. Nil to plugin code | — |
 | ChatCycleReply | (text, back) → text\|nil | Tab / Shift+Tab reply cycling | — |
@@ -1229,7 +1234,7 @@ achievement and reward-selection APIs.
 | FindMapLocation | (x, y) → — | Find path to a map point | commands |
 | FindPathShown | () → bool | A find path is shown | — |
 | EndFind | () → — | End the find path | commands |
-| ZoneName | () → long, short | Current zone | — |
+| ZoneName | ([with_entry]) → long, short [, entry] | Current zone. Pass `true` for the zone entry counter, which is nil outside the world. | — |
 | GameTime | () → hour, minute \| nothing | Game clock | — |
 | MapAutoZ | ([on [, above [, below]]]) → on, above, below | Auto Z setting (get or set) | commands |
 | AtlasIndex | () → {pages={{file,title,parent}}, zones={{zone,name,page,x0,y0,x1,y1,id,expansion,allowed}}} | Atlas index | — |
@@ -1446,12 +1451,14 @@ or -1 and say so in the chat window. Only call these on the client's thread, fro
 | `close_spell_book`, `clear_spell_recovery`, `set_window_pet(id)`, `inspect_item(id, augments)` | `actions` | |
 | `max_camera_distance`, `set_max_camera_distance(d)` | `actions` | |
 | `open_bank(banker)` | `actions` | the bank window at a spawn (0 the player), without a banker's checks. Added later in ABI 3: test `HAILSTONE_HOST_HAS(host, open_bank)` first |
-| `get_buff_data_bulk(out, size)`, `get_pet_buff_data_bulk(out, size)`, `get_target_buff_data_bulk(out, size)`, `get_spawns_data_bulk(out, size)` | `read` | the player's buff slots, the pet window's buffs, the current target's buffs, or every spawn in the zone (bulk note 1) |
-| `get_buff_name_data_bulk(out, size)` | `read` | the player's buff slots with each caster's name in place of its spawn id (bulk note 2) |
-| `get_avail_aa_data_bulk(out, size)`, `get_avail_disc_data_bulk(out, size)` | `read` | the owned alternate abilities by ability (group) id, or the combat abilities by spell id, each with its name (bulk note 3) |
-| `get_xtarget_data_bulk(out, size)` | `read` | every extended target slot: type, spawn id, aggro meter percent and HP percent, 16 bytes a slot, as many whole records as fit |
-| `get_raid_data_bulk(out, size)` | `read` | the raid roster: a 40-byte `HS_Bulk_RaidHeader`, then one `HS_Bulk_RaidData` per member (bulk note 4) |
-| `get_spells_data_bulk(ids, id_count, out, size)` | `read` | spells by id: an i32 count, then per id an `HS_Bulk_SpellFixedRecord` (509 bytes; `found` 0 for an unknown id), its `stringCount` texts (the name, cast texts, description, target, resist and category names) and its effect lines in MacroQuest's `ParseSpellEffect` wording, each a u16 length and the bytes; step by `recordSize` (layout in [docs/plugins.md](Plugins-and-Scripts#getspellsdatabulk) "get_spells_data_bulk") |
+| `get_buff_data_bulk(out, size)`, `get_pet_buff_data_bulk(out, size)`, `get_target_buff_data_bulk(out, size)`, `get_spawns_data_bulk(out, size)` | `read` | every buff slot of the player (`size` must hold every buff and song slot, RoF2's 1798 bytes, or 0 comes back; one record more, 1827, brings the discipline slot, the last), the pet window's buffs, the current target's buffs (an 8-byte `HS_Bulk_ListHeader`, i32 `count` of records written then i32 `total` the client holds, then as many records as fit, each followed by its caster's name; the header alone, 0 and 0, with no target or before the server sent the target's buffs; 0 bytes below 8), or every spawn in the zone (`size` at least 4096, or 0 comes back; 4112 for any record), as packed records in the machine's byte order (layout in [docs/plugins.md](Plugins-and-Scripts) "Buff, spawn, extended target and raid records"); returns the bytes written. Added later in ABI 3: test `HAILSTONE_HOST_HAS(host, <field>)` first |
+| `get_buff_name_data_bulk(out, size)` | `read` | every buff slot of the player as `get_buff_data_bulk` gives them, with each caster's name in place of its spawn id: each 29-byte record followed by the name (`size` must hold every buff and song slot with their names, or 0 comes back; the discipline slot comes when its record and name fit too; layout in [docs/plugins.md](Plugins-and-Scripts) "Buff, spawn, extended target and raid records"); returns the bytes written. Added later in ABI 3: test `HAILSTONE_HOST_HAS(host, get_buff_name_data_bulk)` first |
+| `get_avail_aa_data_bulk(out, size)`, `get_avail_disc_data_bulk(out, size)` | `read` | the owned alternate abilities by ability (group) id, or the combat abilities by spell id, each with its name: an 8-byte `HS_Bulk_ListHeader` (i32 `count` of records written, i32 `total` the client holds), then `count` records (i32 id, i32 name size, the name's bytes), as many whole records as fit, so `count < total` means the buffer was too small (layout in [docs/plugins.md](Plugins-and-Scripts) "Buff, spawn, extended target and raid records"); returns the bytes written, 0 below 8. Added later in ABI 3: test `HAILSTONE_HOST_HAS(host, <field>)` first |
+| `get_xtarget_data_bulk(out, size)` | `read` | every extended target slot: type, spawn id, aggro meter percent and HP percent, 16 bytes a slot, as many whole records as fit (layout in [docs/plugins.md](Plugins-and-Scripts) "Buff, spawn, extended target and raid records"); returns the bytes written. Added later in ABI 3: test `HAILSTONE_HOST_HAS(host, get_xtarget_data_bulk)` first |
+| `get_raid_data_bulk(out, size)` | `read` | the raid roster: a 40-byte `HS_Bulk_RaidHeader`, then one `HS_Bulk_RaidData` per member, as many whole records as fit; the header says `active` 0 and `count` 0 outside a raid. Step records by the header's `recordSize` for `count` of them; `total` is the roster's member count, so `count < total` means the buffer was too small. Returns the bytes written. Added later in ABI 3: test `HAILSTONE_HOST_HAS(host, get_raid_data_bulk)` first |
+| `get_spells_data_bulk(ids, id_count, out, size)` | `read` | spells by id: an i32 count, then per id, in order, an `HS_Bulk_SpellFixedRecord` (265 bytes; `found` 0 for an id the client has no spell for) followed by `slotCount` `HS_Bulk_SpellSlot` effect slots (12 on RoF2, `slotSize` bytes apart), `classCount` class levels (a byte each, 16 on RoF2), `stringCount` texts (fourteen today; the ninth its description, filled in for the player for their own spells: book, disciplines, owned AAs; the last five the names of its target type, resist type, category, subcategory and second subcategory) and its effect lines in MacroQuest's `ParseSpellEffect` wording, each a u16 length and the bytes; step by `recordSize`, as many whole records as fit (layout in [docs/plugins.md](Plugins-and-Scripts)). Returns the bytes written. Added later in ABI 3: test `HAILSTONE_HOST_HAS(host, get_spells_data_bulk)` first |
+| `get_spells_by_name_data_bulk(name, out, size)` | `read` | every spell named `name` (case-insensitive, lowest id first), as `get_spells_data_bulk` gives them for those ids: the count, then as many whole records as fit; the count alone (0) for a name no spell has. Returns the bytes written. Added later in ABI 3: test `HAILSTONE_HOST_HAS(host, get_spells_by_name_data_bulk)` first |
+| `acquire_bulk_buffer(size)`, `release_bulk_buffer()` | | the plugin's own bulk buffer, `HS_BULK_BUFFER_SIZE` (2 MiB) bytes, for the `*_data_bulk` reads' `out`, so it need not allocate its own: acquire returns it and sets `*size`, or NULL and 0 outside the plugin's own callbacks. It is the plugin's until it releases it, the callback it acquired it in returns, or it unloads; a release in a nested callback of the plugin's leaves the outer one's hold; never zeroed (zero it yourself if you need to). More in [docs/plugins.md](Plugins-and-Scripts) "The bulk buffer". Added later in ABI 3: test `HAILSTONE_HOST_HAS(host, acquire_bulk_buffer)` first |
 | `cursor_origin()` | `read` | how the item on the cursor got there: `HAILSTONE_CURSOR_ORIGIN_UNKNOWN` (0, also empty), `_INVENTORY` (1, the player's pickup) or `_SERVER` (2, the server put it on the empty cursor); [docs/plugins.md](Plugins-and-Scripts#the-cursor-items-origin) "The cursor item's origin". Added later in ABI 3: test `HAILSTONE_HOST_HAS(host, cursor_origin)` first |
 | `add_ui_function(name, fn, user)`, `remove_ui_function` | `ui` | a function the plugin's windows call as `hs.Plugin("<name>").<name>(...)` |
 | `arg_count`, `arg(i, out)`, `arg_field(i, key, out)` | | a UI function's arguments |

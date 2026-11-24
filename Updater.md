@@ -18,7 +18,7 @@ Code: `src/app/updater.*` (check, download), `src/app/update_install.*` (install
   updater's word on it (`ui::update_status_text`):
   - "Checking for updates...", "Up to date", "Version 0.5.0 is out";
   - "Could not check for updates" (offline, no manifest yet: the reason is only logged);
-  - "Updates are off: <why>" (a development build, `update.check=0`, no HTTPS, a test run).
+  - "Updates are off: <why>" (a development build, `update.check=0`, no HTTPS, a test run, a box set's other window).
 
   Under it, **What's new** (this version's part of the shipped `CHANGELOG.md`, `core/changelog.h`; greyed when
   missing) and **GitHub** (CMake `HAILSTONE_PROJECT_PAGE`, in the system browser). The Gamepad pack puts both under
@@ -34,7 +34,7 @@ Code: `src/app/updater.*` (check, download), `src/app/update_install.*` (install
     now.
 - **Skip** writes `update.skip=<version>`: that release is not offered again, a newer one is. Skip before an
   automatic download has begun stops it starting.
-- A release with no package for the player's system (say, no Linux arm64 build) is shown with its Release notes only.
+- A release with no package for the player's system (say, no Windows arm64 build) is shown with its Release notes only.
 - For packs: the notice is `view.update` (`ui::LoginView::update`, text from `ui::update_notice_text`) with
   `hs.LoginDo("updateDownload" | "updateRestart" | "updateSkip" | "updateNotes")`; the corner is `view.about`
   (`version`, `build`, `status`, `text`, `notes`, `page`) and `hs.LoginDo("openProject")`.
@@ -172,12 +172,18 @@ and the plugins are gone):
 2. Each old file is moved into `previous/` and its new one into place.
    - Each move's journal line is flushed before the move (write-ahead), so after a power cut every file in
      `previous/` has its line.
+   - On Linux and macOS `previous/` gets a hard link to the old file, which stays in place until the new one is
+     renamed over it, so no moment leaves a name (the program itself among them) without a file. On Windows, and on a
+     file system without hard links, the old file is renamed away first (see "Limits and open points").
    - Both are renames on one volume, which Windows allows for a running program and its loaded libraries, and each
      is on the disk before the next begins.
 3. The files a component shipped before and no longer does are moved into `previous/` as well.
 4. `installed.txt` is written, and `state.txt` becomes `pending`.
 
 The install waits while the box set's other windows run (they use the same files), and happens at a later quit.
+Those windows are started with `--box-child` (`app/updater.h` `kBoxChildArg`) and have no updater and no add-on
+downloads of their own: only the first window downloads into `download/` and `addons/` and installs, so two windows
+never write the same `.part` file, and a window that quits first never installs while its siblings run.
 
 ### Start and rollback
 
@@ -209,13 +215,17 @@ updater and the add-on manager otherwise run as usual.
    `-DHAILSTONE_BROWSER=ON`, on a clean checkout of the release commit ([docs/ci.md](CI-and-Local-Builds)):
    - Linux x64 in the `hailstone-linux-build:24.04` container (`tools/docker/linux.Dockerfile`), so it runs on
      Ubuntu 24.04 and newer;
+   - Linux arm64 in the same container built for arm64, under QEMU on an x64 machine (`tools/docker/build.sh
+     linux-arm64`, [docs/ci.md](CI-and-Local-Builds#builds-in-containers) "Builds in containers"). Its tests are best run natively on an arm64 machine
+     (`--no-test`, then copy the build folder there), as they run slowly under QEMU;
    - Windows x64 with MSVC under Wine (`tools/docker/msvc_build.sh`, [docs/ci.md](CI-and-Local-Builds#msvc-under-wine) "MSVC under Wine");
-   - macOS arm64 by the macOS workflow, started on the release commit (`gh workflow run macos.yml -f ref=<commit>`,
-     [docs/ci.md](CI-and-Local-Builds#macos-arm64) "macOS arm64"). It builds, tests, installs and signs ad hoc; its artifact is step 2's folder.
+   - macOS arm64 is on hold ([docs/plan.md](Plan), 0.9) and not part of a release for now. When a test build is wanted, the
+     macOS workflow makes it on the release commit (`gh workflow run macos.yml -f ref=<commit>`, [docs/ci.md](CI-and-Local-Builds) "macOS
+     arm64"): it builds, tests, installs and signs ad hoc, and its artifact is step 2's folder.
 
-   For the first two, `CMAKE_ARGS=-DHAILSTONE_BROWSER=ON tools/docker/build.sh linux-x64` (and `windows-x64`;
-   [docs/ci.md](CI-and-Local-Builds#builds-in-containers) "Builds in containers") does this step and step 2, leaving `dist/<platform>/hailstone`. Under Wine it
-   leaves out four tests that only fail there: run those on Windows by hand.
+   For the first three, `CMAKE_ARGS=-DHAILSTONE_BROWSER=ON tools/docker/build.sh linux-x64` (and `linux-arm64`,
+   `windows-x64`; [docs/ci.md](CI-and-Local-Builds#builds-in-containers) "Builds in containers") does this step and step 2, leaving `dist/<platform>/hailstone`. Under Wine it
+   leaves out the tests that only fail there ([docs/ci.md](CI-and-Local-Builds#builds-in-containers) "Builds in containers"): run those on Windows by hand.
 
    Run each platform's `hailstone_tests` (Windows under Wine) before going on; the macOS workflow runs its own.
 2. Install each platform's client (without the server plugins, which are released as add-ons, each by a
@@ -241,8 +251,10 @@ updater and the add-on manager otherwise run as usual.
    ```
 
    This writes `hailstone-0.2.0-alpha-linux-x64.zip` (no top folder) and its line in `hailstone-update.txt`. The zip
-   is reproducible (sorted, dated 1980-01-01, Unix permissions kept). A symbolic link goes in as its target; a link
-   back into a folder holding it stops the tool.
+   is reproducible (sorted, dated 1980-01-01, Unix permissions kept). Files and folders whose name starts with `.`
+   are left out. A symbolic link goes in as its target, which must lie inside `--dist` (a link out of it, or back into
+   a folder holding it, stops the tool); `--out` may not lie inside `--dist`. A name the updater's zip reader would
+   refuse (core/zip_read.cpp `is_safe_zip_path`) stops it too.
 4. Sign the manifest:
 
    ```sh
@@ -288,6 +300,13 @@ its folder's permissions) and never written over an existing file.
   - An app bundle would need its own install step (the binary is in `Contents/MacOS/`, while `install_dir()` would
     be `Contents/Resources/`) and is not made.
   - No macOS release has been run on a Mac yet, nor its update.
+- **Windows: a moment without the program.** Windows lets a running program's files be renamed but not replaced, so
+  the old `hailstone.exe` (and each other file) is moved into `previous/` before the new one is moved in.
+  - Both moves are on the disk before the next begins, but a power cut exactly between the two leaves the folder
+    without `hailstone.exe`.
+  - The player then moves `update/previous/hailstone.exe` back by hand, and the next start rolls the rest of the
+    cut-off install back (a `moved` line with nothing in `previous/` leaves the file in place).
+  - Linux and macOS keep the old file in place until the new one replaces it in one rename.
 - **Downloads start over.** A broken-off download starts again from the beginning (no HTTP range requests). A
   package already downloaded whole is kept.
 - **Other Hailstone windows** the client did not start (not the box set's) are not seen. On Linux they run on; on

@@ -118,7 +118,8 @@ The paths come from `src/platform/paths.h`:
 
 - `install_dir()` is the binary's folder; the shipped parts are read from it (`shaders_dir()`, `ui_packs_dir()`).
 - `data_dir()` is where everything written goes: `install_dir()` itself.
-- `HAILSTONE_DATA_DIR`, when set, names another folder.
+- `HAILSTONE_DATA_DIR`, when set, names another folder. An EverQuest folder named there (or given to
+  `platform::use_data_dir`) is refused at start as below (`platform::given_data_dir_problem`).
 
 No settings are read from outside the folder (no `~/.config`, no `%APPDATA%`) or imported from another folder.
 
@@ -224,7 +225,7 @@ Some keys stay in `hailstone.ini` whoever plays (`Config::is_shared_key`):
 - the computer's graphics tier: `display.gpu_tier`;
 - what is taken only at start: `display.msaa`, `display.upscaler`, `ui.name`, `ui.scale`, `ui.cpp_windows`,
   `ui.dev_windows`, `ui.perf_*`, `game.fixed_step`, `audio.enabled`, `audio.soundfont`, `audio.mix_ahead`,
-  `nav.threads`, `nav.prebuild`, `display.extra_shields`.
+  `nav.threads`, `nav.prebuild`.
 
 A shared key still in a character's file moves into `hailstone.ini` when the character enters, if that has none. The
 UI packs' script settings (`ui/settings/<pack>.txt`) are shared too; the window layout is per character
@@ -349,7 +350,10 @@ geometry. A **classic folder** fills them in: another install with the old files
 Live also has new `.eqg` zones under the RoF2 names arena, bazaar, highpasshold, lavastorm and nektulos. Those load as
 `.s3d` when there is one. With a live base and none, the `.eqg` loads only when the server's own files bring it or the
 safe point sent at zone-in (OP_NewZone) has its floor at most 10 units under it (`is_revamped_zone_name`,
-`game/revamped_zone.h`); otherwise the zone is refused rather than loaded as the revamp.
+`game/revamped_zone.h`); otherwise the zone is refused rather than loaded as the revamp. With both files (arena and
+nektulos in a live folder), the same test picks: the `.eqg` when the safe point stands on its floor, the `.s3d` when it
+does not or when no safe point has come (`Zone::from_eqg` records which). A file the server's own assets bring decides
+without the test.
 
 Why: a stock server can run either geometry under one name and the zone-in packets do not say which (PEQ's Bazaar
 version 0, expansions 3 to 8, is the old zone; version 1, expansion 9 on, the revamp). The original loads the `.eqg` by
@@ -358,7 +362,7 @@ no floor under them. Checked: `CDisplay::StartWorldDisplay` (tries `.EQG` first)
 
 Still open:
 
-- Live's arena.s3d and nektulos.s3d still win, although PEQ runs the revamp there ([docs/unknowns.md](Known-Gaps)).
+- Whether a RoF2 folder's own arena.s3d and nektulos.s3d are the live folder's ([docs/unknowns.md](Known-Gaps)).
 - Live's chapterhouse, clz, crescent, relic, tutoriala and tutorialb differ from RoF2's too (the classic-era client's
   clz and tutorials as well) and may not match the server's maps.
 
@@ -404,11 +408,15 @@ RoF2 reads one maps folder file by file; this is a deliberate difference.
 
 #### Map packs
 
-A maps directory (a map pack: the map window's combo, `[Main] MapSkin`) is a subfolder of `maps/` in any of the four.
+A map pack is a subfolder of `maps/` in any of the four locations above.
 
-The chosen one is looked for in all four first, then the plain folders; the combo lists the subfolders of all four.
-Options picks it too (Display > Interface > Map Pack in the modern pack, Interface > Map pack in the gamepad pack),
-kept per character in `UI.ini`, and rereads the list each time, so a pack dropped in shows up without a restart.
+Choose **Map Pack** in the map window (on the Zone tab in Modern). In Gamepad, use the D-pad to focus the dropdown
+and A to open it. Options also offers the setting under Display > Interface in Modern and Interface in Gamepad.
+Both controls use the same per-character `[Main] MapSkin` setting in `UI.ini`.
+
+The map looks in the chosen subfolder in all four locations first, then in the plain folders. **Default** uses
+the plain folders. The list holds the subfolders of all four. It is read again each time the map window opens, and
+with the map closed whenever Options asks for it, so a pack dropped in shows up without a restart.
 
 #### Zone names
 
@@ -459,6 +467,11 @@ A broken-off download keeps the complete files for the next try and leaves the f
 A server without the script does not answer. After 5 s (30 s for a server that sent files before, whose zone may be
 hashing new ones) the zone-in goes on with what is there.
 
+A login without a saved server (a `--user` test login, or a launcher's login) downloads nothing but the server's
+`hailstone.cfg`, at most 1 MB, into `servers/<profile>/.admission/`, only to read `[client] deny` ([docs/plugins.md](Plugins-and-Scripts)). It
+waits for the list as above, so on a server without the script its first zone-in also takes the 5 s. `hailstone.cfg`
+is hashed again at every login, so a copy edited by hand is replaced by the server's.
+
 #### What it trusts
 
 Paths must be relative. Refused:
@@ -504,8 +517,12 @@ compressing the files again would gain about 5 %. Speed comes from asking ahead:
 - 32 pieces are asked ahead, into a 2 MiB socket receive buffer.
 
 A missing piece is asked for again (`ServerFileSync::kChunkRetry`, `kChunkRetries`) at once when a later one has come
-(the script answers in order), or after 3 s. After 5 requests for one piece the sync fails and the zone-in goes on
-with the old files.
+(the script answers in order), or after 3 s with nothing.
+
+- A piece skipped again after 5 requests fails the sync.
+- A server that just goes quiet fails it once 30 s pass with nothing from it (`kChunkTimeout`).
+
+Either way the zone-in goes on with the old files.
 
 When the server's files change during a download (its list id moves on), the script answers with a stale error and
 the download restarts on the new list; more than three restarts in one sync fail it.
@@ -560,7 +577,7 @@ files are in `servers/<profile>/characters/<world>/<name>/` (`core/character_fil
 | `IgnoreList.txt` | the mail ignore list (the address book's Ignore button), the same format |
 | `GuildNotes.txt` | the guild window's personal notes ("%08X %s %s" lines) |
 | `chat.ini` | chat filters and user colours |
-| `options.ini` | the game options (Options window, /lootnodrop, /trackplayers, /log ...) |
+| `options.ini` | the game options (Options window, /hidecorpses, /lootnodrop, /trackplayers, /log ...) |
 | `<name>.txt` | the chat log (/log; `eqlog` unless named). Kept open while logging, each line written through at once; `/log off` closes it |
 
 The blocked buff lists in `hotbuttons.ini` are `[BlockedSpells]` `BlockedSpellID0..29` and `[BlockedPetSpells]`
@@ -569,6 +586,20 @@ The blocked buff lists in `hotbuttons.ini` are `[BlockedSpells]` `BlockedSpellID
 The asset folder's `defaults.ini`, `eqclient.ini` and `UI_<name>_<server>.ini` are read as defaults under these files
 and never written; so are its `userdata/AddressBook.txt` and `userdata/IgnoreList.txt`, the books a character starts
 from when it has none.
+
+#### Character settings import
+
+Use `/import` while playing the character that should receive the settings. Select a source character and world from
+the configured game data folder, then choose socials or hotbar buttons. The dialog lists detected layout, trader,
+barter, and saved hotbar files for reference.
+
+The preview shows additions, matching slots, and skips with reasons. It displays social commands for review and
+skips unsupported commands, occupied slots (including scripted socials), and unresolved action references. Applying
+fills only the reviewed empty slots. Imported socials run when activated in play. The source files are read-only.
+
+Hailstone saves the previous `hotbuttons.ini` under `import-backups/` in the active character's directory before
+updating the settings. **Restore backup** in the import window is available while the current settings match a
+saved import revision. Edits after an import prevent that backup from overwriting them.
 
 ## Builds and installs
 

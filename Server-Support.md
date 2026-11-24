@@ -69,10 +69,43 @@ client_files/
   zone-in. The player's own scripts, plugins and asset files run only as far as the file allows.
 - **Without one** (plain EQEmu, or this script without the file) the client sets no rules: players run what they like.
 
-Everything the file can say is in [docs/plugins.md](Plugins-and-Scripts) and `hailstone.cfg.example`. Players get changes at their next login.
+### Deny Hailstone access
 
-Check a folder with `hailstone_check client_files/` (built with the client): it shows what the cfg says, warns about
-what it does not understand, and names the files a client will refuse.
+Set the following in `client_files/hailstone.cfg`, and leave the script's `enabled` and `client_files` settings at 1
+(the defaults; see Settings below): the client reads it from the files the script sends.
+
+```ini
+[client]
+deny = on
+```
+
+When Hailstone receives this setting during the first zone-in, it disconnects before completing entry and shows
+“This server does not allow Hailstone. Please contact the server owner.” The default is `deny = off`.
+This check relies on successful policy delivery and an up-to-date, unmodified Hailstone client.
+
+### Automation controls
+
+Set these keys in `client_files/hailstone.cfg` to disable Ability Book autoskill and Lua socials.
+
+```ini
+[abilities]
+autoskill = off
+
+[socials]
+mode = off
+faces = off
+```
+
+`autoskill = off` stops automatic ability use from the Ability Book. Players can still use abilities manually.
+`mode = off` blocks Lua social presses. Ordinary command socials still work, and the Lua Social editor can still
+preview commands in a dry run without sending them. `faces = off` also disables Lua button faces, which can
+otherwise read game state even with `mode = off`.
+
+See the full policy settings in the [plugin and scripting guide](Plugins-and-Scripts) and the sample in
+[`hailstone.cfg.example`](hailstone.cfg.example).
+
+Run `hailstone_check client_files/` to see the policy, warnings about unknown settings, and any files a client
+will refuse. The checker is built with the client. Players get changes at their next login.
 
 ## Settings
 
@@ -115,6 +148,16 @@ two go in `Resources/`), so they match the database.
 
 A zone hashes the folder (SHA-256) when it starts, keeping the hashes in `client_files/.hailstone-cache` by size and
 time so only new or changed files are hashed again.
+
+One zone hashes at a time:
+
+- A zone with files to hash first makes the folder `client_files/.hailstone-lock` (its start time and name in
+  `owner`).
+- Another zone that finds it waits, a second at a time, then takes the hashes the first wrote to the cache and
+  hashes only what is still missing, so a server starting all its zones at once hashes a new folder once.
+- A zone that already has a list keeps it while another hashes, rather than wait in the middle of a player's request.
+- A lock older than 15 minutes, or one with no owner after 10 seconds, is a stopped zone's: it is removed with a line
+  in the log. After waiting five minutes a zone hashes anyway. Deleting `.hailstone-lock` by hand is safe.
 
 When a client asks and the list is older than `files_rescan` (5 minutes), the zone looks again. Looking runs `find`
 and `sha256sum` and holds the zone while they run, so it happens at most that often and never more than every 30 s.
@@ -266,6 +309,8 @@ The script then:
 
 1. in the inviter's zone, makes EQEmu's checks with EQEmu's words: in a guild, the rank's invite permission
    (`guild_permissions`), the name is a character ("could not be found"), not in a guild, no invitation pending;
+   then its own: an inviter invites at most five different players a minute (counted by the inviter's zone), since
+   an invitation reaches any Hailstone player online as a prompt, and EQEmu's only reached the inviter's zone;
 2. leaves the invitation in the data bucket `hailstone:guildinvite:<character id>` (20 s) and signals the
    character (`eq.cross_zone_signal_client_by_char_id`);
 3. in the invitee's zone, sends the client the invitation (wire opcode 0x1431), which asks the usual

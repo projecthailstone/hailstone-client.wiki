@@ -25,10 +25,12 @@ A script manifest may opt into managed startup with `autoload 1` (scripts only).
 
 ## What the player sees
 
-**Add-ons** on the login screen opens a card in the Modern pack (beside the characters card, open until Close), a page
-under More in the Gamepad pack, or a window in the client's own ImGui screen. All three draw `ui::LoginView::addons`
-(`view.addons` in Lua, app/lua_ui_pregame.cpp). The Modern card has two tabs: **Find add-ons** (the store, below),
-where it opens, and **My add-ons** (the list).
+**Add-ons** on the login screen opens a card in the Modern pack, a page under More in the Gamepad pack, or a window
+in the client's own ImGui screen. All three draw `ui::LoginView::addons` (`view.addons` in Lua,
+app/lua_ui_pregame.cpp). The Modern card opens beside the login and character cards when they fit side by side; in a
+narrower window it opens on its own, with **Close** near the top to return to login. The Modern login and Add-ons
+cards scroll when their contents exceed the available height. The Modern card has two tabs: **Find add-ons** (the
+store, below), where it opens, and **My add-ons** (the list).
 
 **Find add-ons** lists every add-on of the add-on index (see Finding add-ons). A pasted link (below the store in the
 Modern pack) works for any add-on.
@@ -88,6 +90,9 @@ login left it:
 login screen, with no login under way and no box set window running. Nothing runs at the login screen and plugins load
 from copies in `cache/plugins/`, so an install never changes a file under a running script or plugin. One downloaded
 in the world waits for the next login screen, or the next start; it is not downloaded twice.
+
+The box set's other windows (started with `--box-child`) neither check, download nor install add-ons: the first
+window does, once they have quit.
 
 **Auto-update is off** for every add-on until the player switches it on in its row. The switch is written as
 `autoupdate`; an old `auto 1` in `installed.txt` (clients up to 0.7.0-beta set it unasked) reads as off.
@@ -317,7 +322,12 @@ build/hailstone_sign keygen <secret-key-file>                  # once; keep it o
 build/hailstone_sign sign <secret-key-file> release/hailstone-addon.txt
 ```
 
-- The script checks the client's rules for what a package may hold before it makes anything.
+- The script checks the client's rules for what a package may hold before it makes anything:
+  - the names its zip reader takes (no `\`, `:` or control character, no part ending in `.` or a space, no Windows
+    device name such as `aux.lua`);
+  - the version as the client parses it (no leading zeros).
+- It leaves out files and folders whose name starts with `.`, stores a link as what it points to only when that lies
+  inside the package's folder, and refuses an `--out` inside a package's folder, where old zips would be packed.
 - Its zips are reproducible (sorted, dated 1980-01-01), so an unchanged package keeps its hash.
 - `hailstone_sign sign` writes the key's line into the manifest and signs it; `verify` checks it.
 - Upload everything in `release/` to a GitHub release.
@@ -516,7 +526,11 @@ ui-addons/<addon>/ an installed interface add-on (its ui/<pack>/ folders, UI pac
 
 - `installed.txt` is saved as `installed.prev.txt` before it is rewritten and put back with the old files, so the list
   matches the disk. One that wrote `done` is left as it is.
-- Each journal line is flushed before the move it names (write-ahead), each move is on the disk before the next, and
+- Each journal line is flushed before the move it names (write-ahead). The lines go in two batches of one synced
+  write each, the old files' moves out and then the new files' moves in; every place a batch moves to is checked free
+  before its lines are written, so a line for a move a cut-off install never made finds nothing there and the undo
+  skips it.
+- Each move is on the disk before the next, and
   each unpacked file is flushed before it moves: a power cut leaves no empty file and no moved file without its line.
 - A file left in `previous/` after an undo (a lost or damaged journal, a failed move back) may be the only copy of the
   player's old file, so `previous/` is renamed `kept-<time>/` with a warning in the log, not removed.

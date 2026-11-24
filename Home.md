@@ -41,6 +41,16 @@ These pages are built from the repository's `docs/` folder by `tools/sync_wiki.p
 - [Known gaps](Known-Gaps)
 - [Contributing](Contributing)
 
+## Agent handbook
+
+- [Hailstone agent briefing](Agent-Briefing)
+- [Shared workflow for contributors and agents](Agent-Workflow)
+- [Find where a change belongs](Agent-Codebase-Map)
+- [Compatibility and ownership contracts](Agent-Compatibility-Contracts)
+- [Build, test and verify Hailstone](Agent-Validation)
+- [Worked changes in Hailstone](Agent-Recipes)
+- [Hailstone contributor glossary](Agent-Glossary)
+
 ## Game rules and rendering
 
 - [Character mechanics (src/game/mechanics)](Mechanics)

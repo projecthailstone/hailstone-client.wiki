@@ -35,6 +35,16 @@
 - [Known Gaps](Known-Gaps)
 - [Contributing](Contributing)
 
+**Agent handbook**
+
+- [Agent Briefing](Agent-Briefing)
+- [Agent Workflow](Agent-Workflow)
+- [Agent Codebase Map](Agent-Codebase-Map)
+- [Agent Compatibility Contracts](Agent-Compatibility-Contracts)
+- [Agent Validation](Agent-Validation)
+- [Agent Recipes](Agent-Recipes)
+- [Agent Glossary](Agent-Glossary)
+
 **Game rules and rendering**
 
 - [Mechanics](Mechanics)

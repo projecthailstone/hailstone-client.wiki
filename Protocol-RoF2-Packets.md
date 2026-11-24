@@ -55,18 +55,18 @@ The player's own zone dword takes its instance from the player profile (`zoneIns
 
 #### Zone lines
 
-Client-initiated: `game/zone_lines.{h,cpp}`, `GameConnection::request_zone_change`.
+Client-initiated: `game/zone_lines.{h,cpp}`, `GameConnection::move_to_zone`.
 
 1. During zone-in the zone sends `OP_SendZonepoints`, its zone points' targets.
 2. When the player's feet enter a zone-line region of the zone WLD ([`docs/formats/wld.md`](Format-WLD), "Regions"), the region's tag gives the zone, instance and target position: a "zone 255" tag through the zone-point table by number, otherwise directly.
-3. The client sends C→Z `OP_ClientUpdate` with its current position, then C→Z `OP_ZoneChange` {zone, instance, target y, x, z, reason 0, success 0}.
+3. The client sends a reliable C→Z `OP_ClientUpdate` with its crossing position, including any legacy coordinate adjustment, then C→Z `OP_ZoneChange` {zone, instance, target y, x, z, reason 0, success 0}. The update goes on the reliable stream, as DoTeleportB @0x507ca0 sends it. No movement reports go out while any zone change waits for its answer, retries included: the original blocks in `RequestZoneChangeStatusBlocking` @0x52cee0 and its main loop does not run.
 
 The EQEmu server (`zone/zoning.cpp` `Handle_OP_ZoneChange`, zone_mode ZoneUnsolicited) checks only the zone:
 
 - It takes the zone point **nearest to the last reported position** among those leading to that zone (`zone/zone.cpp` `GetClosestZonePoint`, range 40000).
 - It refuses the current zone (`SendZoneCancel`).
-- It ignores the coordinates sent; the arrival point is that zone point's target.
-- If its water map does not put the reported position in a zone line, it reports `MQZoneUnknownDest` to its cheat manager but still zones the player.
+- It ignores the coordinates sent; the arrival point is that zone point's target, with each `999999` replaced by the corresponding reported coordinate.
+- If its water map does not put the reported position in a zone line, it logs "Closest zone point ... WARNING" and reports `MQZoneUnknownDest` to its cheat manager but still zones the player.
 
 #### The zone change
 
@@ -193,6 +193,7 @@ Allocation 58: base STR 85, DEX 75, AGI 80, STA 85, INT 75, WIS 75, CHA 75, defa
 |---|---|---|---|
 | ZoneEntry | C→Z | 0x5089 | 76 B: u32 eq_crc32(name), `char[64]` name, u32 spell CRC, u32 spell-assoc CRC (EQEmu reads only the name) |
 | ZoneEntry / NewSpawn | Z→C | 0x5089 / 0x6097 | one spawn per packet (below) |
+| MobRename | Z→C | 0x2c57 | 200 B: `char[64]` old name, `char[64]` repeated old name, `char[64]` new name, u32 reserved, u32 apply flag |
 | PlayerProfile | Z→C | 0x6506 | variable (below) |
 | NewZone | Z→C | 0x1795 | 948 B NewZone_Struct; decoded: names (+0/+64/+192), ztype +470, fog RGB +471/+475/+479 (×4), fog min/max clip +484/+500 (4 floats each), gravity +516, time type +520, rain/snow +521..+536, sky +570, exp mult +584, safe y/x/z +588/+592/+596, max z +604, underworld +608, minclip/maxclip +612/+616, short name 2 +704, zone id/instance +852/+854, underworld teleport +868, suspend buffs +876, lava +880/+884, no bind +889, no attack +890, fall damage +894, fast regen +896.., fog density +916, no levitate +940 |
 | TimeOfDay | Z→C | 0x5070 | 8 B: u8 hour, minute, day, month, u32 year (note 1) |
@@ -203,6 +204,7 @@ Allocation 58: base STR 85, DEX 75, AGI 80, STA 85, INT 75, WIS 75, CHA 75, defa
 | DeleteSpawn | both | 0x7280 | Z→C 5 B: u32 id, u8 1; C→Z 4 B: u32 own spawn id (note 2) |
 | SpawnAppearance | both | 0x0971 | 8 B: u16 id (0 = me), u16 type, u32 parameter |
 | ChangeSize | Z→C | 0x4707 | 16 B: u32 id, f32 size, u32 0, f32 1.0 (sent instead of SpawnAppearance type Size) |
+| SetBodyType | Z→C | 0x2115 | 8 B: u32 spawn id, u32 property set id (`Resources/CharacterPropertySets.txt`); other sizes are ignored (0x4c5747). Not in EQEmu's table; stock EQEmu does not send it ([docs/mechanics.md](Mechanics), Actor property sets) |
 | HPUpdate | Z→C | 0x2828 | 10 B: i16 id, u32 current, i32 max |
 | MobHealth | Z→C | 0x37b1 | 3 B: u16 id, u8 percent |
 | ChannelMessage | both | 0x2b2d | cstr sender, cstr target, u32 0, u32 language, u32 channel, 5 B, u32 skill, cstr message, 15 zero bytes (note 3) |
@@ -218,6 +220,11 @@ Allocation 58: base STR 85, DEX 75, AGI 80, STA 85, INT 75, WIS 75, CHA 75, defa
 2. DeleteSpawn C→Z is sent on zoning and camp exit. Received for the target: the target clears and auto attack stops. For the trade partner: the trade is cancelled (OP_CancelTrade {partner, me}); EQEmu tells only the player who left. Checked: msgEQRmPlayer @0x4b8380, CTradeWnd_CancelAndClose.
 3. ChannelMessage: the server ignores everything after the message. Sent names are at most 63 characters and the message 2047 (EQEmu's DECODE strcpy's the names into `char[64]`). Checked: SendNewText (0x40, 0x800).
 
+With a nonzero apply flag, MobRename looks up the first old name case-insensitively, including its spawn suffix.
+It replaces the name on the same spawn, preserving the spawn ID and target selection. For the player's own spawn it also
+renames the character (0x4d5a10): the connection's character name and the profile's take the new name, so the
+own-corpse and leadership checks and the next zone's entry use it.
+
 ### Combat (`net/zone_packets.h` "combat", `GameConnection::handle_combat`, rules in `game/combat.{h,cpp}`)
 
 | Packet | Dir | Opcode | Layout |
@@ -226,6 +233,7 @@ Allocation 58: base STR 85, DEX 75, AGI 80, STA 85, INT 75, WIS 75, CHA 75, defa
 | TargetCommand | both | 0x58e2 | 4 B: u32 target. The server echoes it when it accepts a target (and sends it for pets); refused targets get "You cannot see your target" |
 | AutoAttack / AutoAttack2 | C→Z | 0x109d / 0x3526 | 4 B each: u32 1 on / 0 off; both sent when the attack flag changes. EQEmu reads byte 0 of AutoAttack and ignores AutoAttack2 |
 | Consider | both | 0x742b | 20 B: u32 player, u32 target, u32 faction, u32 level, u8 pvp, 3 B. See note 1 |
+| ConsiderCorpse | C→Z | 0x5204 | Same 20 B layout as Consider, with the player and corpse IDs and the remaining fields zero |
 | Damage | Z→C | 0x6f15 | 30 B packed: u16 target, u16 source, u8 type, u32 spell, i32 damage, f32 force, f32 hit heading, f32 hit pitch, u8 secondary, u32 special (1 wild rampage, 2 rampage). See note 2 |
 | Death | Z→C | 0x6517 | 32 B, **not translated**: the server's Death_Struct. See note 3 |
 | HPUpdate | Z→C | 0x2828 | 10 B (above). Own HP (cur, max) at zone-in and on change, without the items' HP. See note 4 |
@@ -247,6 +255,19 @@ Allocation 58: base STR 85, DEX 75, AGI 80, STA 85, INT 75, WIS 75, CHA 75, defa
 4. HPUpdate: EQEmu `SendHPUpdate` sends `GetHP() - itembonuses.HP`. The client adds the items' HP back for everything that shows or reports it (`GameConnection::own_hp`, [docs/mechanics.md](Mechanics)).
 5. ExpUpdate tip flag: the original shows the experience tip when it is 2. It is not AA experience, which only OP_AAExpUpdate carries. EQEmu sends 0.
 6. Animation: action n is the n-th clip of C01..C11, D01..D05, L01..L09, O01, S01..S05, P01..P07, T01..T09, S06..S28, P08, O02, O03.
+
+Considering an NPC or player corpse sends `OP_ConsiderCorpse`, as the original does (Cmd_consider @0x4df830,
+for spawn type 2 and up, without the consider tip). EQEmu's `Client::Handle_OP_ConsiderCorpse` sends the
+remaining decay time and, for player corpses, the resurrection time or status. The client displays these
+replies through the usual formatted, simple or plain chat message handlers.
+
+`/consider` sends nothing in two cases, as Cmd_consider does. With no target it prints eqstr 13063 ("Consider
+whom?"). A living target whose race carries the race table's vehicle flag (PlayerClient vftable slot +0x50,
+PlayerClient_IsVehicleRace @0x59e530: the ships and boats) gets 13064 ("You can't consider that."); a vehicle's
+corpse still sends `OP_ConsiderCorpse`. Both lines use the default chat colour (dsp_chat 0x111). The reply
+handler (CEverQuest::Consider @0x5239a0) keeps its own lines: 12240 ("Consider who?") when the target is not in
+the spawn list and 12241 for a corpse, which stock EQEmu never sends since corpses go through
+`OP_ConsiderCorpse`.
 
 #### Combat: observed sequences
 
@@ -353,7 +374,7 @@ Only OP_ShopPlayerBuy/Sell (field copies) and OP_CancelTrade have a RoF2 transla
 | ShopPlayerBuy | C→Z | 0x0ddd | 32 B Merchant_Sell_Struct: u32 merchant, u32 me, u32 item slot (the item's instance id) + u32 high dword (0), u32 quantity, 12 bytes unset (0). Refused locally with an item on the cursor (8548) or too little money (12060/12061) |
 | ShopPlayerBuy | Z→C | 0x0ddd | same, quantity bought, u32 total price at +24. See note 2 |
 | ShopPlayerSell | C→Z | 0x791b | 20 B Merchant_Purchase_Struct: u32 merchant, TypelessInventorySlot {i16 slot, i16 bag sub-slot, i16 augment, i16}, u32 quantity, u32 price (unset by the client; 0). Refused locally: not droppable 12062, a non-empty bag 12064, augmented 5360, a sale pending 12063 |
-| ShopPlayerSell | Z→C | 0x791b | same with the copper paid; slot -1 = refused (1364). The sold count leaves the stack (no item packet), 1361 "You receive%1 from %2 for the %3(s).", then OP_MoneyUpdate with the new coin |
+| ShopPlayerSell | Z→C | 0x791b | same with the copper paid; slot -1 = refused (1364, colour 0x113). The sold count leaves the stack (no item packet); the copper is credited, wave 0x8a (the cash register) plays and 1361 "You receive%1 from %2 for the %3(s)." prints in the Merchants colour 0x114 (FinishSellingItem @0x6f4200), then OP_MoneyUpdate with the new coin |
 | ShopEnd | C→Z | 0x30a8 | 8 B: u32 merchant, u32 me; answered by an empty OP_ShopEndConfirm (0x3196) |
 | ShopDelItem | Z→C | 0x724f | 12 B: u32 merchant, u32 player, u32 merchant slot (sold out) |
 | TradeRequest | both | 0x77b5 | 8 B: u32 the other side, u32 the sender. See note 3 |
@@ -367,9 +388,9 @@ Only OP_ShopPlayerBuy/Sell (field copies) and OP_CancelTrade have a RoF2 transla
 | ItemLinkClick (say link) | C→Z | 0x4cef | the ordinary OP_ItemLinkClick; the server says the phrase. See note 6 |
 
 1. ShopRequest stock: item packets type 0x64 (header slot type 9, slot = instance id = merchant slot, price = per-unit copper, merchant_slot = stock, -1 unlimited).
-2. ShopPlayerBuy reply: the item arrives first as an item packet type 0x67. There is **no** OP_MoneyUpdate: the client takes the price itself (smallest coins first; the split may differ from the server's, the total agrees) and prints 1437 "You give%1 to %2.".
-3. TradeRequest C→Z is sent on a left click on a spawn while holding an item (within AvatarHeight + 20, 12294). Banker-type classes 40/63/64/66/74 refuse (8505). Z→C (a player asks): the client opens its trade window at once and answers the Ack.
-4. TradeRequestAck: for an NPC the server answers itself ({me, NPC}); the cursor item then goes into the trade (OP_MoveItem cursor → {3, slot}, count 0; a stack merges first) and the 4-slot give window opens. Players get the 8-slot trade window.
+2. ShopPlayerBuy reply: the item arrives first as an item packet type 0x67. There is **no** OP_MoneyUpdate: the client takes the price itself (smallest coins first; the split may differ from the server's, the total agrees) and prints 1437 "You give%1 to %2." in the Merchants colour 0x114. Wave 0x8a (the cash register) plays only when the purse could pay; otherwise the coin is zeroed silently (FinishBuyingItem @0x6ef220, also a trader purchase, TraderShop 10 method 0).
+3. TradeRequest C→Z is sent on a left click on a spawn while holding an item or coin (within AvatarHeight + 20, 12294). Banker-type classes 40/63/64/66/74 refuse (8505). Z→C (a player asks): the client opens its trade window and replies with the Ack if it can trade.
+4. TradeRequestAck: for an NPC the server answers itself ({me, NPC}). After the Ack for a pending request, the client opens the window and moves the held item (OP_MoveItem cursor → {3, slot}, count 0; a stack merges first) or coin (OP_MoveCoin cursor → trade) into the offer. NPCs get four slots and players get eight.
 5. CancelTrade: the client prints 1448/1450 and sends its own cancel back while a partner is set. Refunds come as item packets and OP_MoneyUpdate, then OP_FinishWindow/2 (empty).
 6. Say links: EQEmu say links are item links to item 0xF423F with the phrase id in augment 1 (augment 2 for silent links).
 
@@ -458,7 +479,7 @@ The online client never finishes a cast itself: it gates the cast, starts its ca
 | Damage (spell) | Z→C | 0x6f15 | as above with type 231: the client prints the landing text from it (`ReportSuccessfulHit`). See note 1 |
 | Buff | both | 0x659c | 100 B: u32 entity, SpellBuff (88 B), u32 slot, u32 fade. See note 2 |
 | BuffCreate | Z→C | 0x3377 | u32 entity, u32 tic timer, u8 all buffs (1 = the whole list), u16 count, count × {u32 slot, u32 spell (0xffffffff = removed), u32 tics, u32 num hits, cstr caster}, u8 type (0 own window). See note 3 |
-| TargetBuffs | Z→C | 0x4f4b | as BuffCreate, type 5 (PC) or 7 (NPC): the target window's buffs |
+| TargetBuffs | Z→C | 0x4f4b | as BuffCreate, type 5 (PC) or 7 (NPC): the target window's buffs; an entry for slot 97 or past it (an NPC's most in RoF2, EQEmu's `NPC_BUFFS`) is ignored |
 | BuffRemoveRequest | C→Z | 0x64f2 | 8 B: u32 slot, u32 entity (own id or the pet's): click a buff off. EQEmu fades it if it is not detrimental |
 | DeleteSpell | both | 0x3358 | 8 B: i16 book slot, 2 B, u8 success (the echo: 1 = deleted), 3 B |
 | LoadSpellSet | C→Z | 0x261d | 16 B: u8 forget[12] (non-zero = forget that gem), u32 count (12). See note 4 |
@@ -540,7 +561,7 @@ EQEmu server; the GUI client and `playprobe` as the second player.
 | PetCommands | C→Z | 0x0159 | 12 B: u32 command, u32 target, u8 flag 0, 3 B (note 1) |
 | PetCommandState | Z→C | 0x1dc8 | 8 B: u32 button (EQEmu PET_BUTTON_*: 0 sit, 1 stop, 2 regroup, 3 follow, 4 guard, 5 taunt, 6 hold, 7 ghold, 8 focus, 9 spell hold), u32 state |
 | PetHoTT | Z→C | 0x794a | 4 B: the focused pet's target |
-| PetBuffWindow | Z→C | 0x5882 | the OP_BuffCreate layout (u32 pet, u32 0, u8 1, u16 count, entries, u8 0) |
+| PetBuffWindow | Z→C | 0x5882 | the OP_BuffCreate layout (u32 pet, u32 0, u8 1, u16 count, entries, u8 0); slots from 97 on are ignored, as for TargetBuffs |
 | SpawnAppearance type 25 | Z→C | 0x0971 | the spawn's owner (MasterID); 0 when a charm breaks |
 
 1. PetCommands:
@@ -564,13 +585,19 @@ The client decides locally whether a skill may be used and sends one request; th
 | RemoveTrap | C→Z | 0x71da | 4 B: u32 target |
 | Animation | both | 0x7177 | 4 B: u16 spawn id, u8 action, u8 speed (RoF2 order); fishing sends action 5, speed 5 when standing |
 | Hide, Sneak, Forage, Mend, SenseHeading, Fishing, InstillDoubt (intimidation), SenseTraps, DisarmTraps, LDoNPickLock, TrackUnknown | C→Z | 0x67fe, 0x5d55, 0x5306, 0x0ecf, 0x260a, 0x1e2a, 0x640e, 0x02af, 0x78bf, 0x9be3, 0x4577 | empty |
-| Hide (cancel) | C→Z | 0x67fe | 4 zero bytes: the answer to the server's OP_CancelSneakHide |
-| CancelSneakHide | Z→C | 0x0927 | empty: hide and sneak are over |
+| Hide (cancel) | C→Z | 0x67fe | 4 zero bytes: acknowledgement for the server's OP_CancelSneakHide |
+| CancelSneakHide | Z→C | 0x0927 | empty: clear Hide and Sneak, then send Hide (cancel), own SpawnAppearance type 3 with parameter 0 unless regular invisibility remains (a known spell, or a level the server set for the player), and type 15 with parameter 0 (note 2) |
 | SpawnAppearance (sneak / hide) | both | 0x0971 | type 15 (sneak) parameter 0/1 from the server sets the player's sneak flag; the client sends {me, 15, 0} to stop sneaking and {me, 3, 0} to unhide before a disarm |
 | SkillUpdate | Z→C | 0x004c | 12 B: u32 skill, u32 value, 4 unknown bytes; the value goes into the profile's skills |
 | Track | both | 0x17e5 | C→Z empty (the tracking window asks for the list); Z→C the list (note 1) |
 
 1. Track Z→C: the list is decoded, sorted and filtered for the tracking window (`net/game_connection_tracking.cpp`). A first u32 of 0xff8b344f (`decode_track_reply_header`) is the tracking timer, not a list.
+2. CancelSneakHide: the original (HandleWorldMessage @0x4c7623, @0x5319e0) answers only for the flags it holds:
+   Send_OP_Hide @0x52b9e0 while hidden (OP_Hide {0}, type 3 when the visibility level changed, eqstr 12337), then
+   @0x52bae0 while sneaking (eqstr 12338, type 15). Hailstone sends all three whatever its flags (a fixed RoF2
+   gap): EQEmu's `Client::CancelSneakHide` sends the packet only while it holds the player hidden, its Hide roll
+   is independent of the client's, and it clears its hidden flag and relays the reveal to nearby clients only on
+   the client's type 3 with 0. The lines are printed only for a flag that was set.
 
 ### Doors and ground objects (`net/door_packets.h`, `GameConnection` in `net/game_connection_doors.cpp`, rules in `game/doors.{h,cpp}`, drawing and collision in `app/world_objects.{h,cpp}`)
 
@@ -612,11 +639,17 @@ Every door moves each frame by elapsed ms × 0.02 ticks (nothing moves on a fram
 
 A door not in its default state returns by itself after a repop time (10 s for types 0 and 5, 20 s for most). EQEmu's close timer resets only the server's state silently, so the client's return is what closes ordinary doors.
 
-The click range: the 3D distance from the player to the door must not exceed the player's height + 20 + the door actor's bounding radius. Else eqstr 1462 "You can't reach that, get closer." (EQEmu checks 100 units, `Range:MaxDistanceToClickDoors`).
+For a mouse pick, the 3D distance from the player to the hit point must be within the player's height + 20.
+Activations without a hit point measure to the door origin and add the scaled actor radius to the reach.
+An out-of-range activation shows eqstr 1462 "You can't reach that, get closer."
+EQEmu separately checks `Range:MaxDistanceToClickDoors` (100 units by default).
 
 Teleport doors (types 57/58 with a destination) are moved by the server with OP_RequestClientZoneChange.
 
 The actor is placed at (Y, X, Z), turned by Heading (counterclockwise like spawns), tilted by DoorAngle about its Y axis, and scaled by size %.
+For classic door actors whose visible triangles are passable, an authored WLD mesh polyhedron provides collision
+in the same moving transform. Mouse clicks still hit the displayed mesh. Door-type movement filters still apply.
+A replacement spawn record refreshes the scene actor for that door ID, including its model and movement filter.
 
 ### Alternate advancement, training, tradeskills and tasks (`net/aa_packets.h`, `net/training_packets.h`, `net/task_packets.h`, `GameConnection` in `net/game_connection_progress.cpp`, rules in `game/alt_adv.h`, `game/training.h`, `game/tasks.h`)
 
@@ -985,6 +1018,8 @@ EQEmu's deposit acknowledgement has its failed flag where RoF2 reads the slot to
 2. RaidUpdate actions:
    - 0 add (148 B: + u8 class @140, level, group leader, 5 B; parameter = group 0..11 or 0xffffffff); 1 remove; 5 disband (5062); 8 create; 10 the zone-in reset (136 B); 17/18 lock/unlock; 20 invitation (5065, 5067).
    - 14 the raid leader's leadership ranks and 30 leader (392 B: the 64 dwords from +136 are Leadership_SetRaidAbilityRanks' block, raid ability n at dword n; 30 also 5069 / 5070).
+     EQEmu sends the new leader's name at both +72 and +4 in action 30. The client prefers +72 and falls back to +4 when it is empty.
+     If both names are empty, the client applies the ranks and keeps the previous leader without announcing a change. This is a deliberate change from RoF2, whose CRaid_HandleSetLeader (0x47e850) reads +72 alone and clears the leader, printing 5070 with a blank name.
    - 32 loot type (+136); 33 / 34 looter added / removed (+72); 35 MOTD (1164 B; 6349).
    - 36 a member's note (204 B: the member at +72, the note at +140; EQEmu sends the notes after the roster).
 3. RaidDelegateAbility:
@@ -1030,6 +1065,8 @@ Tried live against EQEmu with two clients (playprobe `--duel`, `--duel-wait`, `-
 | InspectAnswer | Z→C | 0x71ac | 1860 B: requester, inspected player, 23 × char[64] worn names, 23 × u32 icons (0xffffffff none), char[288] message. Shown within 20 (else 1402); the window closes when the player goes beyond 20 (checked once a second) |
 | InspectMessageUpdate | C→Z | 0x4d25 | 256 B: our inspect message |
 | Surname | C→Z | 0x0423 | 100 B: our name[64], u32 0, surname[32]; after ConfirmationDialog 0x6f (9050), prints 9051. No argument with a surname: dialog 0x75 (5155) → empty OP_ClearSurname 0x3fb0 |
+| GMLastName | Z→C | 0x46ce | 200 B: name[64] (the key), gmname[64], lastname[64], 4 × u16 (EQEmu sets all to 1; the client tests the dword at 196). The named spawn (and the profile, for the player) takes lastname; apply 0 or an unknown name is ignored |
+| LevelAppearance | Z→C | 0x3bc9 | 64 B: u32 spawn id, 5 × {u32 effect id, u32 attach slot, u32 flag}. EQEmu sends effects 0x4d..0x51 (77..81, actoremittersnew.edd) on a level-up, on spell point 1 (chest) or 2 (head), flag 1 for two of them. A group with effect id 0 is skipped. Each used group becomes an emitter of the actor file on the spawn's spell point: flag 0 attached to the point, flag 1 placed once on the floor below it, 0.05 above, with the point's scale ([docs/unknowns.md](Known-Gaps)) |
 | GMSummon / CorpseDrag | C→Z | 0x486f / 0x0904 | 152 B (GMSummon_Struct): corpse name[64], our name[64], u32 0, u32 zone id, the corpse's y, x, z (float bits), u32 0; the corpse is the target, else our first corpse in the zone (13048 none); prints 13047 |
 | CorpseDrop | C→Z | 0x7037 | the target's name and NUL |
 | Shielding | C→Z | 0x52e5 | 4 B: target (warriors of level 30+; 4030/4031/4033/6826) |
@@ -1065,6 +1102,7 @@ Tried live against EQEmu with two clients (playprobe `--duel`, `--duel-wait`, `-
 | SharedTaskInvite / SharedTaskInviteResponse | Z→C / C→Z | 0x3444 / 0x7582 | 136 B {i32, i32 invite id, `char[64]` task, `char[64]` inviter} / 12 B {0, invite id, i8 accepted, 3} |
 | Stun / ItemRecastDelay / Bind_Wound | Z→C | 0x36a4 / 0x15a9 / 0x0386 | u32 duration ms (+2 B) / 12 B {delay s, recast type, bool} / 8 B {u16 target, u16, u16 type: 3 start, 1 done, 4 target dead, 5 gone, 7 no bandage} |
 | Sound (QuestReward_Struct) / CashReward | Z→C | 0x1a30 / 0x5f7a | 68 B {giver, our id, exp, faction, mod, copper +20, silver, gold, platinum} / 16 B {copper, silver, gold, platinum}: coin added without a coin update |
+| GMKill | Z→C | 0x51d3 | 132 B {`char[64]` the named player, `char[64]` the GM, u32} (EQEmu forwards the GM's own /kill packet to every client in the zone, the GM's included, and does not kill the player itself): the name is compared with our name without case, and on a match the struck-down line (eqstr 1391, colour 10), wave 0x8f and the client's own kill: the profile HP (`0x45ffa0`, PcProfile +0x3394) and the own spawn's HPCurrent (`0x4423b0`, +0x2e4) set to -10000 and the RespawnTimer (+0x2bc) cleared, with nothing sent back, no OP_Death and no respawn window, so the player lies at -10000 until the server's next OP_HPUpdate (in the original the zone message handler at `0x4c3250` takes 0x51d3 to the case at `0x4c8a23` through the byte and pointer tables at `0x4d4998` / `0x4d4980`) |
 | GuildMemberAdd / Delete / Level / PublicNote / SetGuildRank (= RankAltBanker) / Details | Z→C | 0x2925 / 0x3141 / 0x1bd3 / 0x01f9 / 0x0b9c / 0x69b9 | u32 guild first; see GameConnection::handle_world_social |
 | Charm / DisciplineUpdate / Untargetable / YellForHelp / GetGuildMOTDReply | Z→C | 0x5d92 / 0x759e / 0x053c / 0x4e56 / 0x4f1f | 12 B {owner, pet, 1 on / 0 off} / 300 × u32 / 8 B {spawn, targetable} / u32 yeller / the GuildMOTD struct |
 | Weblink | Z→C | 0x6f4b | the address, NUL-terminated (EQEmu `Weblink_Struct`); the case @0x4c5b5d opens it in an HTML window ([docs/browser.md](Browser)) |
@@ -1084,7 +1122,7 @@ Tried live against EQEmu with two clients (playprobe `--duel`, `--duel-wait`, `-
 | SharedTaskMemberList / MemberChange | Z→C | 0x1e7d / 0x0119 | {u32, u32, count, × {name, u32 mission, u8 leader}} / {u32, u32, u8 added, name} |
 | AdventureInfoRequest / AdventureInfo / AdventureDetails | C→Z / Z→C / Z→C | 0x3cb0 / 0x4c54 / 0x5648 | u32 the recruiter (class 60) / its text or the server's refusal / the adventure offered (NUL-terminated strings) |
 | AdventureRequest / LDoNButton | C→Z | 0x2c6c / 0x5327 | 12 B {risk 1 normal / 2 high, recruiter, objective 0 any .. 4 rescue} / 1 B accept the offer |
-| AdventureData / AdventureUpdate / AdventureFinish | Z→C | 0x7171 / 0x1b01 / 0x400f | 2084 B {u32 (0 with no adventure: all zero), `char[2048]` text, seconds to enter, seconds left, risk (EQEmu: 0 normal / 1 high; RoF2 reads it as the request's 1 / 2, `0x618790`), f32 x, y, z, show compass, u32} / 8 B {current, total} / 8 B {won, points} |
+| AdventureData / AdventureUpdate / AdventureFinish | Z→C | 0x7171 / 0x1b01 / 0x400f | 2084 B {u32 reserved, `char[2048]` text, seconds to enter, seconds left, risk (EQEmu: 0 normal / 1 high), f32 x, y, z, show compass, u32 reserved} / 8 B {current, total} / 8 B {won, points} |
 | AdventurePointsUpdate | Z→C | 0x65c3 | 140 B {available; each theme's points at +56, +76, +96, +116, +136} |
 | AdventureStatsRequest / Reply | C→Z / Z→C | 0x5a62 / 0x2370 | 1 B zero (native sender reserves one byte; EQEmu ignores it) / 96 B: successes, failures, rank, percentage rank × {total, five themes} |
 | AdventureLeaderboardRequest / Reply | C→Z / Z→C | 0x7093 / 0x7f79 | 12 B {order 0 wins / 1 percentage, theme 0..5, risk 0 all / 1 normal / 2 high (EQEmu ignores risk)} / 7220 B {order, reserved, our successes, failures, rank, 100 × {`char[64]`, successes, failures}}; EQEmu zeroes both leading words |
@@ -1126,6 +1164,10 @@ Duel state (`game::DuelState`) is the player we challenged or accepted, the chal
 
 #### Adventures: requests and leaderboard
 
+- EQEmu can send AdventureData with the usual reserved words and blank briefing and timers to retain door access
+  for a completed instance. A subsequent AdventureUpdate can still carry the final count.
+- EQEmu confirms leave and reports expiry with AdventureInfo text `You are not currently assigned to an adventure`
+  (with or without a final period). A denied leave uses a red system chat message and retains the assignment.
 - Stats and leaderboard requests are each gated for ten seconds (EQEmu: eight and four).
 - The leaderboard category index interleaves order within theme: `order = category % 2`, `theme = category / 2`. Risk is the second selector's raw index.
 - The player profile's counted LDoN block has six u32 entries: reserved, the five theme balances, then the available total (`rof2.cpp ENCODE(OP_PlayerProfile)`). Point updates replace these.
@@ -1512,6 +1554,29 @@ A 0x1228 {0} or 0x6213 ends it, and so does a zone change. Escape cancelling it 
 
 Not built: the ghost's fit to walls and surfaces (ItemPlacement_UpdatePosition), free mode's mouse moves, the binding of a placement session to the 0x21ea NPC item whose guid it is, the polls, `/outputfile realestate`'s rows.
 
+### Screen text and the camera effect (`net/notice_packets.h`, `game/text_overlay.h`, `game/camera_shake.h`)
+
+OP_Marquee (0x502e, zone → client; EQEmu's `ClientMarqueeMessage_Struct`): six u32 and the text, NUL-terminated, at
+byte 24. The case @0x4cb7f7 hands the first three to `CTextOverlay::DisplayText` as the colour, the priority and the
+alpha (EQEmu names those fields type, unk04 and priority), then the fade-in, fade-out and hold times in ms. A debug log
+is the only other effect: no chat line. The text takes the overlay's one line, as OP_TaskActivityComplete's lines do
+(the priority is signed: a lower one is ignored while another line shows). Stock EQEmu (`Client::SendMarqueeMessage`)
+sends priority 10 and, unless a quest gives another, alpha 510: the overlay keeps only the alpha's low byte, so a fade
+past 255 wraps (what EQEmu's notes call the extra blinks). EQEmu has no RoF2 encoder for either packet: the bytes go
+out as built. The original reads the struct without a size check; a packet too short for the six words or without the
+text's NUL is dropped here.
+
+OP_CameraEffect (0x127f, zone → client; 8 bytes): u32 duration in ms, f32 intensity. The case @0x4c6f73 sets the
+camera effect (`game/camera_shake.h`): a stronger intensity replaces the current one (an equal one too, and only a
+longer duration moves the end), a weaker one or a NaN is ignored. Each frame adds a random offset of up to half the
+intensity each way to the drawn camera's position; the duration runs out, the clock going backwards wipes it, and a
+zone-in resets it (the original's zone-in path @0x4939b0). The player itself never moves.
+
+The original adds the offset in the per-frame camera driver @0x796dd0 and hands the shaken position to its render
+camera; when that camera refuses the position (its vtable slot 0x38 returns nonzero) it falls back to the unshaken one.
+Here the shaken position is only drawn: picking and line of sight keep the true camera, and no fallback is made
+([docs/unknowns.md](Known-Gaps)).
+
 ### Spawn (ENCODE(OP_ZoneSpawns))
 
 The temporary-pet byte is kept as `game::Spawn::temp_pet` (nonzero = true). Combat chat uses it with the owner to recognise the player's temporary pets, which do not take the permanent pet's window focus. Stock EQEmu writes it as zero and swarm spawns omit petOwnerId, so the record alone cannot establish swarm ownership (see the melee-line rules in [docs/mechanics.md](Mechanics)).
@@ -1554,7 +1619,7 @@ Every array is read by its own count prefix (20 bandoliers × 4 items is the one
 13. Birthday, account start, last login, minutes played, entitled, expansions; counted languages (bytes).
 14. u16 zone, u16 instance, f32 y, x, z, heading; u8, pvp, u8, gm; u32 guild, u8 rank, u32, u8, u32; u64 exp; u8.
 15. Bank coin ×4, shared platinum, … `character_id` after 663 unknown bytes; … AA exp; ….
-16. u8 show helm; u32 rest timer; counted 1024 B; 2 u32; u8.
+16. u8 show helm; u32 remaining rest cooldown in seconds; counted 1024 B; 2 u32; u8.
 
 ### Guild banners
 

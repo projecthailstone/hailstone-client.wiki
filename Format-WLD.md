@@ -48,6 +48,10 @@ raw bytes and never re-encoded before slicing.
 - A payload shorter than its fields need becomes an empty entry in `errors()`, so the fragment numbering stays intact.
 - A fragment that runs past the end of the file rejects the whole file.
 - Unknown fragment types are kept as empty entries, counted in `unknown_types()`.
+- Two counts have absolute caps besides the bytes left, since what they make in memory is many times their size on
+  disk: a file declaring more than `kMaxFragments` (524288; the largest RoF2 file, iceclad.s3d, has 55572) is
+  rejected, and a 0x03 bitmap name list of more than 4096 names (the most in a RoF2 file is 12) fails as a short
+  payload does.
 
 ## Fragments decoded
 
@@ -64,6 +68,8 @@ Layouts below are after the name reference. `[flag]` marks a field that is prese
 | 0x13 | Track | ref to 0x12, u32 flags, [0x1] u32 frame ms |
 | 0x14 | ActorDef | u32 flags, string ref callback, u32 action count, u32 sprite count, ref bounds, [0x1] u32, [0x2] 28-byte location; actions are each {u32 lod count, lod count × (u32, f32)}; then sprite count × ref (0x2d mesh refs or 0x11 skeleton refs) (note 4) |
 | 0x15 | Actor | ref actor (in objects.wld a string ref to `NAME_ACTORDEF`), u32 flags, ref sphere, [0x1] u32 action, [0x2] location {f32 x, y, z, f32 rotate Z, rotate Y, rotate X, u32}, [0x4] f32 bounding radius, [0x8] f32 scale, [0x10] string ref sound, [0x100] ref to 0x33, then u32 user-data size and user data (note 5) |
+| 0x17 | PolyhedronDef | u32 flags, u32 vertex count, u32 face count, f32 radius, f32 scale (enabled by flag 1), vertex count × f32 xyz, then face count × {u32 index count, that many u32 vertex indices} |
+| 0x18 | Polyhedron | ref to 0x17, u32 flags, [0x1] f32 (purpose unconfirmed) |
 | 0x1b | LightDef | u32 flags, u32 frames, [0x1] u32 current frame, [0x2] u32 sleep, [0x4] frames × f32 level, [0x10] frames × f32 rgb. Shipped flags: 0x4, 0x14, 0x1e. |
 | 0x1c | Light | ref to 0x1b, u32 flags |
 | 0x28 | PointLight | ref to 0x1c, u32 flags, f32 x, y, z, f32 radius |
@@ -91,11 +97,11 @@ Notes:
 
 Region fragments 0x21, 0x22 and 0x29 are described under "Regions" below.
 
-Types seen but not decoded (none is needed for static drawing): 0x08/0x09 camera, 0x16 sphere, 0x17/0x18 polyhedron, 0x2a ambient light, 0x2f/0x37 mesh animation, 0x35 first fragment.
+Types seen but not decoded (none is needed for static drawing): 0x08/0x09 camera, 0x16 sphere, 0x2a ambient light, 0x2f/0x37 mesh animation, 0x35 first fragment.
 
 ### 0x36 mesh
 
-u32 flags, ref 0x31 material palette, ref animation, 2 × ref (unused), f32 centre ×3, 12 bytes unknown, f32 max distance, f32 min ×3, f32 max ×3, then u16 counts in this order: vertices, uvs, normals, colours, polygons, vertex pieces, polygon render groups, vertex material groups, mesh ops, then u16 scale shift. The arrays follow:
+u32 flags, ref 0x31 material palette, ref animation, unused ref, ref to 0x18 polyhedron, f32 centre ×3, 12 bytes unknown, f32 max distance, f32 min ×3, f32 max ×3, then u16 counts in this order: vertices, uvs, normals, colours, polygons, vertex pieces, polygon render groups, vertex material groups, mesh ops, then u16 scale shift. The arrays follow:
 
 - **Positions:** s16 ×3. Position = centre + value / 2^shift. The centre is added for objects as well as terrain, exactly once.
 - **UVs:** old format uses s16 u, v / 256 (1.0 = one texture width), new format f32 u, v. They have a top-left
@@ -146,9 +152,11 @@ radius (the farthest vertex as stored, before the centre). The arrays follow:
   material slot}, the render groups. With flag 0x1000: u32 count and the vertex material groups; flags 0x2000 and
   0x4000 add 12 and 24 bytes. These are not read.
 
-A skeleton whose body meshes are all 0x2C and can draw nothing (every material invisible, or masked with every texel
-of its game file at palette index 0) has its body dropped: IVM keeps the body-less skeleton it has always been built
-as ([docs/formats/characters.md](Format-Characters)).
+A 0x2C mesh with no polygons is left out. RoF2's global_chr (the NMS folder's) has IVM's two that way: flags 0, the
+vertices but no polygons, and skin pieces that each count 0. A current EverQuest install's global_chr has the same
+two meshes with their polygons (360 and 80). A skeleton whose body meshes are all 0x2C and can draw nothing (every
+material invisible, or masked with every texel of its game file at palette index 0) has its body dropped: IVM keeps
+the body-less skeleton it has always been built as ([docs/formats/characters.md](Format-Characters)).
 
 ## Render methods → BlendMode
 
@@ -404,7 +412,7 @@ Because tags apply in order, a later `DR...` tag clears an earlier water type. T
 
 Four hard-coded coordinate adjustments are applied as the original applies them (`game::resolve_teleport_index`,
 `game/zoning.cpp`): zones 34→10, 10→34 (x ± 1044 relative to the player), 3→4 (z + 2) and 2→4 (y + 10). The first
-three also move the player; EQEmu ignores the coordinates sent.
+three also adjust the position reported to the server before the zone-change request.
 
 **Corpus** (`wlddump --region-survey`): every classic zone but `sky` has a BSP tree. Tag prefixes found (up to the
 first `_` or digit):

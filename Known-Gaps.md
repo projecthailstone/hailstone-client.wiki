@@ -118,20 +118,24 @@ Short entries stay on one line.
   - Settle: a server-provided request identifier.
   - Native disables selectors during its ten-second guard. Hailstone deliberately allows choosing a pending category
     and sends only the latest after the previous reply.
-- **Leaving an adventure.**
-  - After a granted OP_LeaveAdventure stock EQEmu sends the client nothing (zone/worldserver.cpp ServerOP_AdventureLeaveReply clears only the zone's copy).
-  - Now: the window keeps showing the adventure, with Leave, until the next OP_AdventureData (usually on zoning).
-  - Unknown: what RoF2 shows after leaving. Its adventure dispatcher (`0x420610`) resets the adventure state
-    (`AdventureMgr_SetState(0)`) on opcode 0x0dcb, which EQEmu's patch_RoF2.conf does not map and no stock server
-    sends; whether that is the leave's answer is not established.
-  - Settle: a capture of a stock RoF2 client leaving against a live server, or a server sending the empty OP_AdventureData.
+- **Delayed offers.** An offer carries no recruiter or request ID. After the eight-second wait expires and a
+  new request is sent, a very late offer can be mistaken for the newer one.
+- **Leave replies on other servers.**
+  - EQEmu reports a granted leave or expiry with an AdventureInfo notice. Hailstone also clears the assignment
+    on an empty AdventureData snapshot.
+  - A server that uses a different reply may require a zone change to refresh the client. Settle with a capture of
+    the server's leave response.
+  - RoF2's adventure dispatcher (`0x420610`) also resets the adventure state (`AdventureMgr_SetState(0)`) on opcode
+    0x0dcb, which EQEmu's patch_RoF2.conf does not map and no stock server sends; whether a live server answered a
+    leave with it is not established.
 - **AdventureData's risk.**
   - RoF2 sets the window's risk choice to risk - 1 (`0x618790`, the 1 normal / 2 high of its own request); stock EQEmu sends 0 normal / 1 high.
   - Now: nonzero shows as high. Right for EQEmu; a server sending RoF2's 1 for normal would show as high.
   - Settle: a capture from the original live servers.
 - **Reserved words.**
   - Unknown: the native meaning of AdventureData's leading/trailing reserved words and leaderboard header +4.
-  - Now: Hailstone follows EQEmu's all-zero adventure clear and ignores the leaderboard reserved word.
+  - Hailstone uses the briefing and timers to distinguish an assignment from a finished-only snapshot and ignores
+    the leaderboard reserved word.
   - Some native actor interaction predicates beyond recruiter class, corpse status and range are not reproduced.
 
 ## Fellowships
@@ -214,6 +218,13 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
   - Sends `OP_CancelInvite`, which stock EQEmu does not handle; the inviter is told only on a server with the Hailstone server script (`server/`).
   - The relay was checked live once, on the NMS test server ([docs/todo.md](To-Do#network-and-session) "Network and session"), not yet on a stock server.
   - The stock handler's other step, removing the decliner from its group, is not done.
+- **Group pet targeting: which pet.**
+  - Unknown: RoF2's F1 (ExecuteCmd case TARGETME @0x4d8000) takes the first spawn whose MasterID is the player's and
+    that is not a temporary pet; F2..F6 (case PARTY1..5 @0x4d80c0) take the member's PetID (+0x2b4). How RoF2 fills
+    PetID, and whether a mercenary, an untargetable spawn or a corpse can be either one, is not traced.
+  - Now: both keys and the Modern pet bar take the live, targetable spawn of pet type whose owner id is the member's,
+    skipping temporary pets, mercenaries and corpses (`group_pet_of`, net/game_connection_group.cpp).
+  - Settle: the writers of PetID in the spawn and charm handlers, or a live RoF2 session with a mercenary and a charm.
 - **Login: already online and kick.**
   - EQEmu's login server never answers 302/114. Its "already online" is 111, a plain refusal, and only with
     `World:EnforceCharacterLimitAtLogin`. It has no kick request (0x16) or reply (0x32).
@@ -373,6 +384,23 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
   - the tether camera's eye drops to bone 0 while sitting, or for the actor animations 0x21 / 0x24 (+0x10c0); not modelled;
   - the camera sweep's filter (0x476410) for actor types 9 and 1 is not resolved: spawns are left out of the sweep.
 - **Placed objects** are triangles of the zone mesh, not separate actors, so actor-only filters do not apply to them.
+- **Passable triangles in the mouse pick.**
+  - Settled: the DLL's per-actor test (`CActorData::FindIntersectionLineSegment` 0x10046780) does not know what the
+    actor is; eqgame's LMouseUp (0x5384d0) maps the actor `GetClickedActor` (0x48b6b0) returned to a ground item
+    (`FUN_004dbba0`), a placed item or a switch only afterwards. A ground item's passable triangles therefore meet
+    the same test as a door's.
+  - Unknown: whether that test takes an actor's static collision mesh (0x100bebb0, no flag test, every pass) or its
+    per-part mesh (0x100c66e0, passable triangles skipped in passes 3 and 4 unless bit 2), and which triangles each
+    holds, for door and ground item models alike; so too what happens to the passable parts of a model that also has
+    solid ones.
+  - Now: a door or ground object whose model has no solid triangle is picked by its passable triangles in every
+    pass; passable parts of models with solid ones, and every placed real estate object's, are not picked.
+  - Settle: tracing which path an S3D or EQG actor model takes (vf4c / vf54 in 0x10046780), or clicking through a
+    passable part in the original.
+- **Classic door collision hulls.** A mesh's referenced WLD polyhedron aligns with the visible gate after adding
+  the mesh centre (checked with Nagafen's gate). Hailstone uses that shape for movement and sight when the door's
+  entire render mesh is passable. Native precedence for models with both an authored hull and solid render faces
+  needs a controlled comparison. Hailstone uses the existing solid faces in that case.
 - **Touching switches.**
   - The hit callback runs for each door hit in the doors' order, not the DLL's quad tree order.
   - A switch moving into a player who stands still does nothing until the player moves (as the original's
@@ -412,13 +440,13 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
   - The offline viewers keep the refusal.
   - Settle: testing other servers' zone tables.
 - **Arena and Nektulos with a live folder.**
-  - Now: the `.s3d` wins over the revamped `.eqg` (`is_eqg_zone`); the safe-point test is not asked.
+  - Now: the safe-point test picks between the two files, as for the zones with no `.s3d`; the `.s3d` loads when it
+    fails or before any safe point has come. By name alone (`is_eqg_zone`) the `.s3d` still wins.
   - Yet PEQ runs the revamp there: its only Arena row's safe point stands 4.2 units above the live arena.eqg's floor
     and 51 above arena.s3d's (6 of 6 spawns on the `.eqg`, 1 of 6 on the `.s3d`); Nektulos version 1 (expansion 10
     on) has 400 of 404 spawns on nektulos.eqg and 39 of 404 on nektulos.s3d.
-  - Open: whether a RoF2 folder's own arena.s3d and nektulos.s3d are the live folder's; whether the safe point should
-    also choose between a present `.s3d` and the `.eqg`.
-  - Settle (the first): comparing the files with a RoF2 install.
+  - Open: whether a RoF2 folder's own arena.s3d and nektulos.s3d are the live folder's.
+  - Settle: comparing the files with a RoF2 install.
 - **The local player's fly mode** ([docs/mechanics.md](Mechanics) "fly mode").
   - The original rebuilds its effect cache, recomputing levitation, whenever something clears the cache flag
     (+0x1a4): OP_Buff in every form, `HitBySpell`, `RemoveAffect`, the buff tick for tick-varying effects, possibly
@@ -491,6 +519,10 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
 
 ## Combat, abilities and spells
 
+- **The target and pet windows' buff slot limit.**
+  - Now: `OP_TargetBuffs` and `OP_PetBuffWindow` entries for slot 97 or past it are ignored (`net::kMaxSpawnBuffSlots`,
+    EQEmu's RoF2 `NPC_BUFFS`), so a hostile packet cannot grow the lists. A stock server never sends more.
+  - Settle: the original's handler for these packets, which shows how many slots its target and pet windows take.
 - **A cure's counters after a fade.** EQEmu fades a fully cured buff before the cure's landing OP_Action.
   - Now: the client skips its counter prediction for that type only when both arrive in the same network update (one `GameConnection::update`).
   - In different updates, the next debuff of that type shows fewer counters than the server holds (its icon stays;
@@ -504,6 +536,12 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
     slot data have known counters.
   - Settle (to predict from zone-in data): confirm how the profile's count maps to per-effect slots (see "Spell gems and
     buff stacking" in [mechanics.md](Mechanics)).
+- **The combat flag across a zone change.**
+  - Now: OP_PlayerProfile's rest timer starts the downtime only (PcClient_ApplyPlayerProfileData @0x57a04a), as the
+    original does, and the combat flag (+0x31bc) keeps its last OP_RestState value. A new login starts out of combat.
+    Zoning while in combat leaves the crossed swords up until the next OP_RestState, if EQEmu sends none at zone-in.
+  - Settle: whether the original clears +0x31bc elsewhere on zoning (the PcClient constructor or the zone-in path), or a
+    capture of zoning while in combat against stock EQEmu.
 - **Slam under an illusion.**
   - Now: granted for every race whose innate table has it (Barbarian, Troll, Ogre and their citizen models 90, 92, 93).
   - EQEmu bypasses the Bash skill check only for races 2, 9 and 10, so under a 90 / 92 / 93 illusion a class without
@@ -652,6 +690,12 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
 
 ## Items, inventory and commerce
 
+- **A bag's contents past its own BagSlots.**
+  - Now: `game::Inventory::put` and `swap` accept any bag sub-slot below `net::kMaxBagContents` (1000), not only those
+    below the bag's BagSlots, so an item the server puts at a sub-slot the bag lacks is kept (and shown nowhere).
+  - Unknown: whether the original drops such an item, keeps it, or refuses the packet.
+  - Settle: the RoF2 client's item placement for a bag (CharacterBase / ItemContainer's put), or such a packet from a
+    test server.
 - **Mercenary liaison window** ([docs/mechanics.md](Mechanics#leaving-an-npc-interaction) "Leaving an NPC interaction").
   - Its range check is the window's observer 0x6eb560 (vftable 0x9f1ef8 slot 1): a liaison id set and the liaison
     missing or beyond 20 units, 3D, hides it.
@@ -898,6 +942,26 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
 
 ## Characters and models
 
+- **Held-model tint index.** `PlayerClient::SetHeldModel`'s OP_WearChange carries `ItemBase_GetPaletteTintIndex`
+  (item definition +0x570) of the primary (slot 7) or secondary (slot 8) item. Which serialised item field fills
+  +0x570 is not traced, so Hailstone sends 0 (stock EQEmu also sends 0 for the spawn's tint indexes). Tracing the
+  item unserialiser's write to +0x570 would settle it.
+
+- **ActorTagInfo.txt beyond the shield flag** ([docs/formats/characters.md](Format-Characters#actortaginfotxt) "ActorTagInfo.txt").
+  - Unknown: what fields 3 to 10 and kind 2 mean. Their layout is known (the loader @0x7f4130 keeps field 3 as an
+    integer, fields 5 to 7 when field 4 is non-zero, fields 8 to 10 when all are above 0); their use is not traced.
+  - Now: only kind 1 is a shield; the other fields are not read.
+  - Settle: trace the users of the record's +8, +0xc and +0x10 in the original.
+- **How a current live client finds its shields** ([docs/formats/characters.md](Format-Characters#actortaginfotxt) "ActorTagInfo.txt").
+  - Unknown: a current live install's file has 9 values a line and lacks the kind field (its field 2 is the 10-value
+    layout's field 3), so the live client must decide shields some other way.
+  - Now: a 9-value line is skipped, so with such a file the original's fixed list decides, as with no file.
+  - Settle: find the live client's shield check, or a 9-value file with a column that matches the 10-value kinds.
+- **Whether a RoF2 install ships ActorTagInfo.txt** ([docs/formats/characters.md](Format-Characters#actortaginfotxt) "ActorTagInfo.txt").
+  - Unknown: the only copies at hand come from later live clients' folders.
+  - Now: the file is read when present; without it the original's fixed list applies (`game::is_stock_shield_model`),
+    which is what the original does either way.
+  - Settle: look in a genuine RoF2 install's `Resources` folder.
 - **Held-item effects.** Keep WLD cloud nodes, bitmap sequences and EQG surface maps.
   - The WLD creator's manager density configuration (`+0xa8`, separate from EDD actor density) is untraced; the native
     default 1 and descriptor opacity are verified and used.
@@ -1031,6 +1095,14 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
     (BuildActorForSpawn @0x48f4b0, [docs/mechanics.md](Mechanics)).
   - Unknown: whether PlayerClient_UpdateHoldingAnimation or a hidden actor's return restarts D05.
   - Settle: reading those two paths for a call to the animation object's slot 3 with 0x10.
+- **Borrowed tracks for a bone named with another model's code** (South Karana's HLF: `HUFBI_L_TRACK`,
+  `HUFL_POINT_TRACK`, `HLMHEAD_POINT_TRACK`).
+  - Now: Hailstone replaces the bone name's first letters by position, as many as the model's code has, so HLF's left
+    arm takes ELF's `<clip>ELFBI_L_TRACK` and hangs as the right one does ([docs/formats/characters.md](Format-Characters)).
+  - Unknown: whether the original builds the borrowed name by position or by the model's code (which would leave that
+    arm at its rest angle there too).
+  - Settle: InitAnimationTracks @0x407800's track-name build, or watching a Halas citizen female idle in South Karana
+    on the original client.
 
 ## World rendering
 
@@ -1157,11 +1229,27 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
     node stays where the first pose puts it.
   - Hailstone's plant sway in the wind is not applied to an object that plays its own animation.
   - Settle: comparing a forest zone (Emerald Jungle) with the original side by side.
+- **Camera shake (OP_CameraEffect) and server marquee text (OP_Marquee).**
+  - Unknown: the visible size of the shake for a given intensity. The offset per axis is read from the disassembly
+    (up to half the intensity each way, in the camera position's units), but no shake was seen in the game.
+  - Unknown: whether the original adds the shake to every camera mode (first person, third person, isometric); here it
+    is added to the drawn camera in all of them, and picking and line of sight keep the true camera.
+  - Not done: the original's per-frame camera driver @0x796dd0 falls back to the unshaken position when its render
+    camera refuses the shaken one (that camera's vtable slot 0x38 returning nonzero; what makes it refuse is not
+    traced). Here the shaken camera is always drawn, so a strong shake may show the camera inside a wall for a frame.
+  - Changed on purpose: the original's clicks likely use the shaken render camera too; here picking keeps the true
+    camera so a click does not jitter.
+  - Settle: a quest's camera effect and marquee against the original client, side by side, and tracing that slot.
 
 ## Audio
 
 - **Reverb and music.** Reverb is simplified (no Miles DSP). Music synthesis uses TinySoundFont rather than a DLS
   synthesiser, ignoring sysex and branch controllers.
+- **The sound of the bank window opening.** Hailstone's Individual Sounds volume "Opening a bank bag" (`audio.open_bank`)
+  - Unknown: whether the original plays a sound when the bank window itself opens; a quick search of the decompiled
+    client found none.
+  - Now: the volume covers the open wave of a bag in a bank or shared bank slot (`GameConnection::container_sound`).
+  - Settle: a trace of the original opening the bank window with sound on.
 - **Duplicate sound names** across archives resolve to the highest-numbered archive.
 - **Non-finite values.** A NaN or infinite volume, level, send or reverb parameter (an EMT gain of "nan" read with
   strtof) is 0, and a non-finite sample (an IEEE-float WAV's) is silence; otherwise it would stay in the reverb for the
@@ -1169,16 +1257,15 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
 - **Wave cache.** Decoded waves not asked for over two zone changes are freed (`SoundLibrary::drop_idle_waves`; the
   global waves stay). A freed wave's next play is skipped while it decodes again, as any wave's first play is. The
   original's wave cache policy is not traced.
+- **The quest reward's coin lines.** The wave plays for OP_Sound (EQEmu's `QuestReward`, the case at 0x4c7d39), not
+  for OP_CashReward, which credits the coin without one (0x4c636d → 0x4bcef0). Hailstone credits both and plays the
+  wave for OP_Sound, but prints none of the lines the original prints there: one per nonzero coin amount, built from
+  the string table (1438, 1440, 1441, 1442: "You receive %1 copper %2." and so on, with 1439 "from %1" naming the
+  giver when its spawn is known).
+  - Unknown: which id goes with which of the four amounts in the code, and the lines' colour.
+  - Settle: the arguments of the BuildStringFromEQSTR and dsp_chat calls between 0x4c7d39 and 0x4c7ff6.
 
 ## UI
-
-- **ImGui assertion in the all-pack smoke test.**
-  - With ImGui debug assertions enabled, `ui_pack_windows_test.cpp` ("every script of the shipped UIs loads") aborts in
-    the gamepad pass on `ErrorCheckUsingSetCursorPosToExtendParentBoundaries`, also with the unchanged upstream
-    gamepad UI. The item display is not open in that fixture.
-  - The offending window's cursor layout still needs tracing.
-  - Release-mode Windows tests pass. Keep assertions on when reproducing; do not treat the aborted full Debug
-    sanitizer run as a pass.
 
 - **Quest Journal and Quest Tracker** (modern).
   - Not checked live: quest updates across zoning, timed quest expiry, shared roster updates and membership actions,
@@ -1186,10 +1273,17 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
   - The journal keeps the server's objective group boundaries as separators; a quest's groups are not labelled as numbered stages.
   - Settle: a live quest session with a packet capture.
 
-- **The NPC target keys** (game/targeting.h).
-  - Unknown: whether the scene graph query that offers the cycle's spawns (EQGraphicsDX9.dll, vtable +0x98) tests line of sight.
-  - Now: every NPC within 500 units is offered. The Hailstone option `tab_line_of_sight` (on by default) adds a sight test of its own.
-  - Settle: reading that query, or pressing Tab in the original client with an NPC behind a wall.
+- **The NPC target keys' sight test** (game/targeting.h, app/client_app_input.cpp `prepare_target_cycle`).
+  - Settled: the scene query (CSceneGraph vtable +0x98 @0x100690f0) drops a spawn that eqgame's 0x5c5860 finds
+    hidden by the world. Unknown: whether that sweep (CDisplay 0x490f60 into s3dCollideSphereWithWorld @0x4767a0)
+    also hits doors and placed objects.
+  - Now: the zone, placed objects and doors as they stand all block, from the camera (a deliberate change; the
+    original starts at the eye point) to any of three points on the spawn (the original: one point 2.5 over it).
+  - Settle: read 0x4767a0's object callbacks, or press F8 in the original with an NPC behind a closed door.
+
+- **Group targeting after a death.**
+  - Now: Hailstone targets the nearest matching player corpse when the member's living spawn is absent.
+  - Settle: check whether RoF2 targets a corpse from the Group window and which it chooses when several are present.
 
 - **Labels and gauges** (`app/lua_ui_values.cpp`).
   - ATK leaves out the profile's `+0x3468` bonus.
@@ -1225,7 +1319,8 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
 - **File selection** browses folders, not the OS shell namespace.
 - **Context tips.**
   - Hooked: experience, group and guild invitations, consent, red con on the attack key and on a target change while
-    attacking, world containers, interactive objects, the Actions window's page on show, player customization.
+    the Red-Con Attack Guard is on, world containers, interactive objects, the Actions window's page on show,
+    player customization.
   - EQEmu never sends the experience tip's flag (the second dword 2).
   - Not hooked: the Actions window's page keys while it is already shown (0x614510's other callers) and its Abilities
     page function 0x613a20; the Options window's Display / Keyboard pages (COptionsWnd::WndNotification, 6 / 7); the hot
@@ -1279,6 +1374,8 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
   - That list also gives channels 82, 83, 86, 87, 90..94 and 96 colours below 355 (2, 4, 13, 15, 274, 283, 285, 286,
     290, 348, 349). Those keep RoF2's channels here, and are in no menu.
   - Settle: a capture of an EQEmu server that sends these colours.
+
+- Chat codes ([docs/mechanics.md](Mechanics) "Chat codes"): where the original sends `&PCT;` for a `%` that is no code, Hailstone sends the `%` itself, as it did before, because it shows received chat as it comes and would print `&PCT;` from another Hailstone player. That an original client shows a received bare `%` as `%` is not checked. `%M` names the pet window's pet (the player's one pet on a stock server); the original takes the first spawn in its spawn list whose MasterID is the player, temporary pets included, and that list's order is not modelled, so with a swarm pet out the two may name different pets. A capture of what an original client shows for a received `%`, and its pick with a pet and a swarm pet out, would settle them.
 
 ## Real estate
 
@@ -1361,6 +1458,9 @@ Real estate is built to the original ([docs/protocol/rof2-packets.md](Protocol-R
   - Settle: running those two in MacroQuest on Windows.
 - **`String.Compare` and `CompareCS`** give -1, 0 or 1. MQ returns `_stricmp` / `strcmp` as they are, whose size (beyond
   the sign) on MSVC is not checked. Settle: `${String[abc].Compare[abz]}` in MacroQuest.
+- **`/target` at an equal distance.** RoF2's GetNearestSpawnMaybe (0x5a04e0) keeps the first of equally near matches
+  in its spawn list's order. Now: the lower spawn id. Settle: how the original orders its spawn list (insertion on
+  OP_NewSpawn or otherwise), from PlayerManagerClient's list code.
 
 ## Server-specific extensions
 
@@ -1387,3 +1487,26 @@ Real estate is built to the original ([docs/protocol/rof2-packets.md](Protocol-R
   - The generic raid service supports subgroup moves and removal to ungrouped.
   - There is no verified native direct subgroup-leader promotion here. An add-on must expose any separate server
     command explicitly rather than claiming the host performed it.
+
+## Last names and the level-up effect
+
+- **OP_LevelAppearance: what is still open** (`net/rename_packets.h`, `app/actor_emitters.h` start_effect). The
+  mapping is settled; the flag-on emitter's axes and one branch of the creator are open.
+  - Known: 0x58fed0 calls the actor's vf126 (vtable +0x1f8, dxgfx `0x1003a950`) with the effect id, the spawn's
+    spell point (`spawn + 0xfec + slot * 4`, no bounds check; `assets/model_points.h`) and the flag byte, skipping a
+    group whose id is not above 0, a missing point or a spawn without an actor. vf126 passes the effect id to the
+    actor-emitter creator (CParticleSystem vtable +0x20, 0x10070640) as an index into `actoremittersnew.edd`
+    (EQEmu's 0x4d..0x51 = 77..81, Lvl_UpB_01..05 in the shipped file), for 5,000,000 ms, with the particle system's
+    actor density and opacity: the same call as an actor's own emitters ([docs/formats/particles.md](Format-Particles) "Actor
+    emitters"), so ActorParticleDensity applies. Each call makes a new emitter.
+  - Flag off: the emitter is attached to the point (it follows it), scale 1. Built.
+  - Flag on: no point; the point's position is cast 1000 units straight down (0x1013681c = -1000) against the
+    collision object (`0x10179114`, vtable +0x1c), raised by 0.05 (`0x10132e6c`), with the point matrix's scale and
+    the actor's turn (actor vtable +0x2c4). Built, except the turn: the emitter takes the world's axes here. A
+    point with no floor within 1000 below keeps its own z (what the original's cast gives then is not read).
+  - Duration: a negative definition duration is its own length; a positive one runs for the asked time (the repo's
+    reading of `CreateEmitter` @`0x1006c920`, through `0x10070440`). Lvl_UpB_01..05 all have a negative duration
+    (0.5 to 1 s).
+  - Not traced: the rest of `0x10070440` (it makes nothing when a definition's byte at `+4` is 0; the loaded
+    definitions have no such flag here).
+  - Hailstone: at most 64 effects run at once, a newer stopping the oldest (the original sets no limit here).
