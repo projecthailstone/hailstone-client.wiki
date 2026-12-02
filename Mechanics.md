@@ -45,7 +45,7 @@ time. They run on plain data (`CharacterSheet`) and are covered by recorded test
 | `attack_rules.*` | who may attack whom (the PvP rules) through `AttackQueries`; live in `game/attack_check.*` |
 | `spell_gems.*` | memorising, linked timers, the usable-slot rule, gem readiness; see "Spell gems and buff stacking" |
 | `find_affect_slot.*` | buff slot choice and stacking over `AffectQueries`; live callees `game/hit_landing.*` |
-| `shown_stats.*` | the AC and ATK the inventory window shows (label cases 0x15 / 0x16), shared with the item comparison ([docs/item-compare.md](Item-Comparison)) |
+| `shown_stats.*` | the AC and ATK the inventory window shows (label cases 0x15 / 0x16; 0x580330 and 0x584f60, whose x 1000 wraps in 32 bits before the divide by 847 / 744), shared with the item comparison ([docs/item-compare.md](Item-Comparison)) |
 | `sheet_builder.*` | the sheet from the live connection; see note 4 |
 
 Notes:
@@ -96,6 +96,9 @@ donation receipt when the cursor is empty. That receipt uses the server's reply.
   (behaviour flags 0x24/0x84/0x44 | 4). `Fpu` rounds every
   result as the FPU does at either precision; `-ffp-contract=off` stops fused operations. Example: drunkenness 64 and
   INT 150 give 102 at 24 bits, 101 at 53.
+- An invalid operation on non-NaN operands (inf - inf, 0 * inf, 0 / 0, a negative square root) gives the x87's
+  default NaN, the negative quiet NaN `0xfff8...` (`0xffc00000` stored as a float). `Fpu` sets it explicitly, since
+  ARM's own default NaN is positive; a NaN operand passes through as on x86-64 (the first one, quieted).
 - A deliberate difference where the original never ends: shadow step (SPA 379) walks its distance down by 2 as a float
   while above 5; from 2^25 up `distance - 2` can round back to `distance` and the original loops for ever. Hailstone
   stops at the first step that leaves the distance unchanged; every base that ends in the original ends at the same
@@ -371,12 +374,13 @@ and felwithea.
 
 #### Animated zone objects
 
-A placed object whose skeleton plays its own animation (Ssraeshza Temple's turning rings, swaying branches) is solid
-where the animation has it (`game/animated_objects.h`; [docs/formats/wld.md](Format-WLD), "Placed-object animation").
+A placed WLD actor with an authored skeleton collision volume uses that volume for movement and scene geometry
+queries. It follows the placement's translation, rotation and scale. Its sprites still draw in their current
+pose. This lets swaying branches pass over players while the tree trunk stays solid.
 
-In the original, `CS3DFile::CreateZoneActorFromActorInst` (0x1001cad0) gives a zone object volume type 1 only with
-placement flag 0x80 (none shipped), and a WLD skeleton's line-segment test takes its per-part mesh path (0x100c66e0).
-The sphere test is taken to work the same way (not traced, [docs/unknowns.md](Known-Gaps)).
+The original hierarchical model's sphere sweep (0x1004a9b0) and line-segment test (0x1004aad0) choose the explicit
+collision volume when present. Without one, they test the parts. In Hailstone, animated objects without a volume
+include Ssraeshza Temple's turning rings (`game/animated_objects.h`; [docs/formats/wld.md](Format-WLD), "Placed-object animation").
 
 Here:
 
@@ -563,7 +567,10 @@ target-type-needs-target, language garbling, profanity filter, partial name look
   as they were. OP_RestState packets update both during play.
 - Casting runs MakeMeVisible(0xb0, 1) unless the spell is a sneak attack or CastNotStanding; a sitting caster stands
   (ChangePosition 100).
-- Line of sight uses the app's collision (eqstr 108).
+- For a spell that requires a visible target, the sight line starts at the caster and tests terrain, solid objects,
+  doors and animated geometry in their current poses. A blocked cast displays eqstr 108 before starting or sending a
+  cast request. Targeted detrimental spells and dispels require sight. Ordinary beneficial casts and optional-target
+  projectiles can start through obstructions. A ground-targeted cast checks sight to the chosen point.
 - The target-type switch measures 2D distance against Range + focus (at most 5 x Range), MinRange (4602), targeted
   AE's 39.99 height and the spawn's body type.
 
@@ -581,9 +588,9 @@ OP_DisciplineTimer; the client never starts a stock timer itself.
 /discipline, the combat abilities window and hot buttons all call doCombatAbility through its address, so a server
 extension's `before_combat_ability` / `after_combat_ability` hooks run for each (for example reuse timers past 20).
 
-Reuse is shared by timer id, id 0 included: a timer marks every ability using that id. Ability tiles and discipline
-hot buttons show a faded red fill and a seconds countdown from that shared deadline; a shorter ability's overlay
-stays full until the shared wait fits its own reuse (a presentation fix).
+Reuse is shared by timer id, id 0 included: a timer marks every ability using that id. The Combat Abilities window
+shows a faded red fill and a countdown. Discipline hot buttons show a compact countdown from the same deadline.
+A shorter ability's overlay stays full until the shared wait fits its own reuse (a presentation fix).
 
 While a discipline is active, gauge 26 gives remaining ticks x 1000 / `CharacterZoneClient::SpellDuration`(spell,
 level, false), 0 when that is not positive, capped at 1000. Checked: gauge 26 helper @0x761600,
@@ -618,19 +625,21 @@ Chat codes (`game::expand_chat_variables`, CEverQuest::DoPercentConvert @0x51b60
   a target.
 - A code is a `%` less than two bytes past where the last conversion left off, or after a space or an apostrophe. That
   point is two bytes past the start of the last expansion, so a code straight after a long expansion is not one
-  (`%T%S` with a target "a gnoll" sends "a gnoll%S"). After eleven expansions every further code position gets `@`.
+  (`%T%S` with a target "a gnoll" shows "a gnoll%S"). After eleven expansions, further recognized codes start with
+  `@` and literal percent signs still display as `%`.
 - They are converted when the line runs, in text the client sends: SendNewText's channels (say, a targeted say,
   group, guild, raid, fellowship, shout, auction, OOC, tell, emote), the chat-server lines (`;` and `[` lines,
   `/1`..`/10` after the bad word filter, a chat-server `/reply`), the whole line a social emote sends, after its period
   (send_social @0x528cf2), and the names of `/assist` and `/shield`. Social hot buttons run their lines as typed, each
   when it runs.
 - The local echoes show the converted text: the channel echoes show the sent text; the emote echo and a social's own
-  line are converted as shown lines (dsp_chat, where a `%` that is no code is left as it is). Received chat is never
-  converted (msg_new_text shows it with dsp_chat's conversion off, @0x4c0e02).
+  line are converted as shown lines (dsp_chat, where a literal `%` is left as it is).
+- Outgoing chat encodes remaining percent signs as `&PCT;` before the packet is sent, protecting them through server
+  relays. Incoming zone chat, emotes and chat-server messages decode the escape once before display. Target and pet
+  variables use the sender's state. Link labels travel with the same transport encoding and keep their text. Emote
+  bodies fit the relay's 512-byte limit, keeping escape sequences whole.
 
-Differences: the original sends `&PCT;` for a `%` that is no code and its chat window shows it as `%`; Hailstone sends
-the `%` itself ([docs/unknowns.md](Known-Gaps)), and copies an item or achievement link whole, so a `%` in its label is never a code.
-`%M` is the pet window's pet, where the original takes the first spawn in its list whose owner is the player.
+`%M` uses the pet window's pet. Item and achievement links are kept whole during variable expansion.
 
 Melee lines (`game::damage_report`, `hit_line_shown`; tests `tests/combat_test.cpp`) follow ReportSuccessfulHit's
 chat filters; a filter hides when its mode is 1 (setting 0):
@@ -670,9 +679,13 @@ swarms, so those cannot be attributed; names and target-cycling flags do not est
   the turn snaps below 1, the gap below 4, 9 above 128, else 4; the bands). Its autorun / run mode writes go to the
   movement state.
 
+**Deliberate change:** while swimming on a clear line, stock and enhanced follow steer the normal swim thrust toward
+the leader's reported spawn Z. Manual camera pitch and avatar height differences do not set the swim direction.
+Within the horizontal stop band, the follower can rise or dive in place until the depths are within one unit.
+
 **Deliberate change (switchable):** the navigation mesh helps /follow where the straight line fails
 ([`docs/navigation.md`](Navigation#follow) "/follow"): the mesh's path steers with the same bands measured along it, and the follow keeps
-on to 400 instead of 200. `hailstone.ini` `nav.follow=0` or `/nav option follow off` gives the original's.
+on to 400 instead of 200. `hailstone.ini` `nav.follow=0` or `/nav option follow off` disables the mesh help.
 
 ## Listener, music, spell sounds and spell gems
 
@@ -766,6 +779,46 @@ A drop on a worn slot then checks the class only (6611). An Attuneable item with
 `can_use_item`: class, then deity 6857, level 136, race 6856 (skipped for type 20), prestige; refusals print for a
 player. Auto-inventory equips only what passes it.
 
+Auto-inventory (`GameConnection::auto_inventory`, AutoInventoryCursorItem @004fe090; `/autoinventory`, the doll, the
+Auto button):
+
+1. A stack tops up the worn slots holding the same item that take it (class check), in slot order.
+2. It then tops up the stacks of the same item (`game::can_stack_with`) in general slots 23..32, then in each bag
+   that takes it (`bag_fit`), slot by slot; a full stack is skipped.
+3. A common item that is not an unattuned Attuneable goes into the first empty worn slot that takes it.
+4. Else the first free general slot, else the first free slot of a bag with room.
+
+Hailstone: steps 2 and 3 are in the other order from RoF2's, a deliberate difference. AutoInventoryCursorItem fills the
+worn stacks, then an empty worn slot, and only then calls PcZoneClient_AutoInventoryOrDropItem @0x586710, which tops up
+the stacks in the general slots in slot order, then in each bag that takes the item (merging only, @0x7e58a0, repeated
+by @0x7e5ee0 while a merge was partial), before it looks for a free general slot and then a free bag slot. So arrows
+with an empty ammo slot and a part stack in a quiver fill the ammo slot in RoF2 and top up the quiver in Hailstone.
+The option `pack_stacks_first` (hailstone.ini `game.pack_stacks_first`, Options > General "Auto-inventory Fills Pack
+Stacks First", on by default) switches it: off, the steps run in RoF2's order (1, 3, 2, 4).
+
+Each top-up is OP_MoveItem {cursor, slot, count moved}, which EQEmu's SwapItem merges; the last move is a whole one
+(count 0). Without a free slot what is left stays on the cursor, and `/autoinventory` says eqstr 5290.
+
+#### Item moves while casting
+
+RoF2: CInvSlot::HandleLButtonUp @0x695670 and HandleRButtonUp @0x697250 ignore every click on an inventory slot,
+with no message, while a spell is being cast that CharacterZoneClient::BardCastBard @0x432960 does not exempt (tested
+after the Ctrl / Shift shortcuts, the Inspect and bank-limit checks, the bazaar route and the item-pending check). A
+put-down or swap from the cursor does nothing either.
+
+Hailstone's (`GameConnection::move_blocked_by_cast`), a deliberate difference: while a spell is being cast that is not
+the player's own bard song (`bard_song`), no OP_MoveItem goes out from a slot other than the cursor. EQEmu's
+`Handle_OP_MoveItem` kicks a player for one ("Inventory desync": a source of server slot 0..32 or above 39 while
+`spellend_timer` runs and the spell is not a bard song). A pickup says "You can't pick up items while casting."
+(Hailstone's line); a split, a stack merge or a move made for the player (sort, scripts) does nothing. A drop or swap
+from the cursor goes on, unlike RoF2's, as does OP_MoveMultipleItems, which EQEmu does not test.
+
+The option `cast_put_down` (hailstone.ini `game.cast_put_down`, Options > General "Put Down Items While Casting", on
+by default) switches the slot click: off, `click_slot` does RoF2's test first and a left click on any slot it handles
+(a pickup, a put-down or swap, a trade or a corpse slot) does nothing, silently, during such a cast
+(`bard_cast_bard` on the player's class). The right click (`right_click_item_original`) already has RoF2's test in
+RoF2's place, after the Alt preview and the bazaar route. Moves made for the player keep the guard above either way.
+
 #### Server moves
 
 - `plan_move_item_apply`: a server OP_MoveItem moves only Possessions <-> Possessions: a swap, MoveItemCount onto a
@@ -775,6 +828,11 @@ player. Auto-inventory equips only what passes it.
   cursor bag's contents, into the bag's first free slots.
 
 #### Coin
+
+Autosplit is set on the server by Options or `/autosplit` using `OP_SpawnAppearance` type 28. Since EQEmu's RoF2
+profile sends zero in the Autosplit field, Hailstone remembers the last choice made here in the character's
+`options.ini` (`[Hailstone] Autosplit`). Modern and Gamepad read that value on login. Logging in sends no Autosplit
+update. On a profile with no saved choice, use `/autosplit on` or `/autosplit off` once to set the desired state.
 
 `move_money` (32-bit wrapping):
 
@@ -798,6 +856,9 @@ client refuses another player's request as busy, since on EQEmu the late answer 
 A deliberate difference from the original, which sends one OP_MoveCoin per move: a same-denomination move of more
 than 2^24 coins goes as two packets, the first rounded down to 24 significant bits. EQEmu's OPMoveCoin scales the
 amount through a float even when the coin type stays the same, so one packet could move a slightly different amount.
+
+When another player offers an item, its name in the trade notification is a chat link you can click to inspect it.
+Updating the stack count of the same item in the same slot leaves the existing notification in place.
 
 On the merchant's Parcels page (0x698290, `GameConnection::parcel_coin_button`) the button is first outlined (+0x259,
 0x6909a0) and the merchant's item and row are cleared (0x6f2120); any later SelectSlot clears the outline. The
@@ -895,6 +956,12 @@ hides the book unless it was open before, mode 2 goes on, else the cast window r
 - `can_use_memorized_spell_slot`: gems < 8, then g - 8 < the SPA 326 total. No profile or profile +0x340c: all.
 - The click needs now > gem timer and now > recovery; the tint needs not casting, a valid spell, now >= both and the
   linked timer ready. The focus reuse mod only shortens the overlay's total.
+- Hailstone: hovering a memorized gem shows a countdown ("Recast in") while its recast overlay is active. Both
+  shipped packs and the C++ spell bar read it from the same display timer as the overlay (`hs.UI.spells.GemInfo`'s
+  `left` field, in milliseconds), so the global recovery alone shows none.
+- Hailstone: **Show extended spell data** (per character, on by default) adds recovery and recast times, range, area
+  range, each effect slot (MacroQuest's ParseSpellEffect text) and the landing and wear-off messages to Spell Info and
+  the books' details. CSpellDisplayWnd::SetSpell shows none of them.
 
 A gem click that cannot cast while a bard song plays stops the song (ClearBardTwist, StopCurrentSpellCast(0): "Your
 song ends.") instead of "You haven't recovered yet..."; the next click casts. Songs stay cast after landing (EQEmu's
@@ -909,14 +976,23 @@ keepcasting), so this is how a bard changes songs (`GameConnection::cast_gem`).
 2. A copy of the same spell is refreshed in place (a lower level refused unless SPA 444; SPA 67 / 101 / 113
    refuse), except a stackable DoT from another caster, which takes a slot of the same spell from a missing
    caster or the character itself, else the first empty one.
-3. Each existing buff is compared slot by slot: SPA 254 ends, a new SPA 45 refuses, the SPAs ignored by stacking skip,
-   SPA 446..449 refuse a smaller base; then the rules of SPA 0/1/10/161/162/332/416/444/450..452, then click-off, SPA
+3. Each existing buff is compared slot by slot: SPA 254 ends (but see `emu_stacking` below), a new SPA 45 refuses,
+   the SPAs ignored by stacking skip, SPA 446..449 refuse a smaller base; then the rules of SPA 0/1/10/161/162/332/416/444/450..452, then click-off, SPA
    58/156, SPA 101 and the special spell ids. Finally calc_affect_change old vs new decides overwrite / block / take
    the detrimental slot.
 4. Else the open effect slot (songs from max - 21, the last slot for a discipline) and, for a beneficial spell, the
    first droppable buff.
 
 Buffs of an unknown spell are cleared on the way. GetEffect gives slot 0 for an index outside 0..96.
+
+A deliberate change from RoF2, option `emu_stacking` (hailstone.ini `game.emu_stacking`, Options > General "Server
+Buff Stacking", on by default): in steps 1 and 3 an SPA 254 is an empty effect slot that is passed over, as EQEmu's
+Mob::CheckStackConflict does, instead of the end of the spell's effects. The server decides whether a buff lands, and
+spells whose files leave empty slots before a real effect otherwise disagree with it: Project Lazarus's Brell's
+Unshakable Barricade has 254 in slots 1 to 3 and max HP (SPA 69) in slot 4, so the original never compares it with
+Spiritual Vitality's max HP in slot 4 and says Spiritual Vitality lands, which the server refuses. It applies to the
+landing prediction and to MQ's `Spell.WillLand`, `StacksWith`, `StacksTarget` and `WillLandPet`
+(`AffectQueries::skip_blank_effects`). Off, the original's rule, which the recorded vectors check.
 
 Its only caller is the hit-by-spell path (`game/hit_landing.*`): no stacking is checked before a cast. The client
 predicts where a buff lands when OP_Action 231 arrives (`HitLandingResult::placed_buffs`), and the server's OP_Buff
@@ -1000,6 +1076,9 @@ before the scan stays unchanged.
 Closing after Loot All waits for every outstanding loot reply. The original's close timing for that overlap is
 untraced ([docs/unknowns.md](Known-Gaps)).
 
+Done, Loot All and movement share one pending close per loot session. Like CLootWnd::AboutToHide @0x6bcd40,
+Hailstone waits for OP_LootComplete after sending OP_EndLootRequest. A close that cannot be sent can be retried.
+
 ## Leaving an NPC interaction
 
 Each service window closes when its NPC is more than 20 units away in 3D (exactly 20 stays open), or the NPC or local
@@ -1017,7 +1096,7 @@ OnProcessFrame calls PlayerClient_IsWithinInteractRange (npc, 0, 20.0) @0x5a06f0
 | Trainer | CTrainWnd::OnProcessFrame @0x7812a0 | 500 ms | |
 | Adventure recruiter | AdventureMgr_Process @0x41fa80 | more than 500 ms since the state was set or last checked | see note 2 |
 | Mercenary liaison | the window's observer 0x6eb560 | every update (see [docs/unknowns.md](Known-Gaps)) | only with a liaison id set |
-| NPC hand-in or player trade | CTradeWnd::OnProcessFrame @0x780b50 | 500 ms | reach is the partner's avatar height plus 20; exactly that stays open |
+| NPC hand-in or player trade | CTradeWnd::OnProcessFrame @0x780b50 | 500 ms | reach is the partner's avatar height plus 20; exactly that stays open (see below) |
 | World tradeskill station | CContainerMgr::Process @0x65d740 (0x4dc160) | more than 500 ms since the last check | the ground item's 3D distance, at most 20; a missing item closes it too |
 
 1. Tribute master: out of reach it stays while an item request is pending (IsItemPending > 0); a missing master
@@ -1035,8 +1114,12 @@ close when their partner dies (Handle_OP_Death @0x532b50).
 
 #### Trades out of reach
 
-Player trades use the hand-ins' 3D distance check, whoever moves; only an open trade is checked. Cancelling credits
-nothing locally; the server's item packets and OP_MoneyUpdate return them.
+Starting a trade with a cursor item or coin uses 3D distance from the player to the partner. RoF2 measures to the
+partner's spawn position (CEverQuest::DropItemOrMoneyOnPlayer @0x5331f0). For grounded NPC hand-ins, Hailstone
+measures to the closest point between the NPC's spawn position and its feet, one avatar height below. This makes
+the lower body of a tall NPC reachable from a ledge below it. Horizontal reach stays at avatar height plus 20.
+The same distance applies to the 500 ms check after the Give or Trade window opens, whoever moves. On cancellation,
+the server returns the items and coin through item packets and OP_MoneyUpdate.
 
 The client that cancels says nothing; the lines come from the server's OP_CancelTrade: 1448 "<name> has cancelled
 the trade.", and 1450 "You have cancelled the trade." for the receiver's own id. Checked: CTradeWnd_CancelAndClose
@@ -1144,7 +1227,15 @@ Also Hailstone's own: selected rows can be sold, donated as tribute, destroyed o
 - Withdraw, at an open bank: each item goes through the cursor into the first free general slot, else a bag with room
   (`stow_cursor_in_packs`, never equipped). A bag and its children move once. Closing the bank stops the job.
 - Destroy: each item is destroyed from the cursor (OP_MoveItem to nowhere), with one confirmation for the batch. A
-  non-empty bag and No Destroy items are left out, rechecked just before each pickup.
+  non-empty bag and No Destroy items are left out, rechecked just before each pickup. The client owns the confirmation:
+  the Modern pack's own window asks it; any other caller of `hs.BulkItems("destroy", ...)` gets the client's question
+  with the count and how many are No Trade or attuned, and the job starts on Yes only if the same items (slot, ID,
+  serial, quantity) are still there. The client draws that question in a window of its own under any pack, which no Lua
+  code sees or can answer, so it appears even when an interface draws no ConfirmationDialogBox and no script can press
+  its Yes. Options' Fast Item Destroy skips the client's
+  question, as it does the single item's.
+- A job that stops with its own item on the cursor puts it back whole in the slot it came from while that slot is free
+  (so a late tribute answer still finds its serial); anything else on the cursor is auto-inventoried.
 
 The window shows beforehand how many items each action takes. A job stops, with a chat line and the cursor put away,
 if the items change under it. The selection records each item's ID, serial and quantity, which must still match, so a
@@ -1166,7 +1257,14 @@ are kept, with a message to refresh by zoning.
 
 #### Right click and use
 
-`right_click_item` is a quick right click; the held button shows the item display.
+`right_click_item` is a quick right click; the held button shows the item display. A left click with Alt held
+shows it too, as in the original: CInvSlot::HandleLButtonUp @0x695670 tests Alt (`GetKeyboardFlags & 0xc`) and calls
+`CItemDisplayManager::ShowItem` instead of a pick-up, after its inspect-container and bank-limit returns and before
+the bazaar route, the item-pending check and the cast check (`hs.ClickSlot`, `hs.BagSlotClick` and `hs.ClickChild`
+read the modifier; the packs report the click as the held button). Alt + left on another player's inspected item or
+on a bank slot past the open window's count does nothing, as there. Alt + left click on a buff shows its spell: the
+buff window (@0x641810, to `CSpellDisplayManager::ShowSpell` through @0x641190), the target window's buffs
+(@0x769ac0) and the pet window's (@0x710800, `ShowBuffSpellInfo`).
 
 - Nothing while IsItemPending, for an invalid slot, the inspect container or a bank slot past the window's count.
 - Alt is the item preview; Ctrl + Shift on a trader's slot selects it.
@@ -1270,6 +1368,12 @@ A click reaches up to the player's height plus 20 units in 3D from the player to
 its own reach checks for scripted clicks. Activations without a pick point measure to the switch origin and add the
 model's radius to the reach. First-person picking excludes the active view actor, including the Eye.
 
+`UseSwitch` (`EQSwitch::UseSwitch` @0x511d70) accepts clicks on damaging switches while they are moving (a switch in
+state 2 or 3 is refused unless it is type 0x9d or `GetSwitchDamage` @0x50f4d0 is nonzero). A player needs at least one
+point of adjusted Disarm Traps skill to use them (`EQSwitch_IsTrapNoDisarmSkill` @0x50fb00, tested when the original
+user is a PC), even when an Eye supplies the click position. The server resolves the click. A server
+can put the switch into state 4 with `OP_MoveDoor` to pause its motion and touch damage until it restores the switch.
+
 A left click in the world with a lockpick or key (item types 12, 0x21, 0x27) on the cursor goes to ClickedSwitch
 (`CEverQuest::LMouseUp` @0x5384d0), whatever is under it and whether or not the switch accepts it; the item stays on
 the cursor. Any other item is dropped (or placed).
@@ -1313,6 +1417,35 @@ Inspect. Each row runs its command's path (`/invite`, `/raidinvite`, the trade r
 Options > General "Player Right-Click Menu" (hailstone.ini `mouse.player_menu`, on by default) switches it off. With
 context menus off (the ContextMenus option, or the player down) the original's right click happens; the gamepad's
 Interact keeps the original's.
+
+#### Right click on an NPC
+
+With **Right-Click to Consider** enabled, a mouse right click on a targetable NPC without another right-click action
+uses the same Consider request and chat reply as `/consider`. It considers the clicked NPC and preserves the current
+target, as in RoF2 (CEverQuest::RightClickedOnPlayer, call at 0x537cf8). Merchant, banker and other NPC interactions,
+boat controls and corpse looting take priority. Click-to-move still walks into range before acting.
+
+The setting is on by default and saved in `hailstone.ini` as `mouse.right_click_consider`. In Modern it is under
+Options > General > Interface. In Gamepad it is under Options > Interface and applies to the mouse. The controller's
+Interact button and the `/click right target` command keep their existing interactions.
+
+A mouse right click on a corpse considers it when looting cannot start locally, such as when it is out of range or
+another loot session is active, as RoF2 does: CEverQuest::RightClickedOnPlayer @0x536d80 falls through to
+Cmd_consider when LootCorpse @0x536720 returns 0. The server replies in chat with the remaining decay time and, for a
+player corpse, resurrection information. A click that sends a loot request continues through the normal loot flow,
+and a loot request the server refuses does not consider. **Right-Click Corpse Consider** (saved as
+`mouse.right_click_corpse_consider`, on by default, in the same menus) switches this off; only that switch is
+Hailstone's.
+
+RoF2 has no such switch: its right click always ends in a consider when nothing else took the click, so the switch
+is Hailstone's. RoF2 also considers in cases this client does not yet:
+
+- a right click on a player that is not a trader considers them, then sends the inspect request when `/toggleinspect`
+  is on (this client opens the player menu or inspects);
+- an interaction that fails (a merchant or banker out of range or already open, or a guildmaster even after training
+  opens) falls through to the consider;
+- the USE key goes through the same function with a range check (consider within 20, else eqstr 0x7c); the gamepad's
+  Interact and `/click right target` here do not consider.
 
 ## Death, teleports, the respawn at bind and camping
 
@@ -1438,6 +1571,11 @@ Tests: `tests/hover_respawn_test.cpp`, `tests/player_placement_test.cpp`; protoc
   other stand prints 12683.
 - Item, say, and achievement links in chat can be clicked during the countdown without interrupting it. New
   inspection requests stop when the client sends OP_Logout.
+- Group membership, member targeting, roles, mentoring and Group Finder stay usable during the countdown. RoF2's
+  Disband (`CEverQuest::Disband` @0x525840) and Group Finder operate while the camp timer runs. Raid invitations,
+  including those from an expedition or shared task, and leaving a raid also work. These actions send through the
+  current zone until logout and leave the countdown running. On servers that offer exact group and pet vitals,
+  their snapshots stay available and refresh through the countdown.
 - At the end the position history goes (when not riding), then OP_Logout.
 - A zone change ends a camp silently. Checked: EnterZone -> ResetClientStateForZone(1) @0x5319f0 clears 0xddf8a0 and
   0xdd2664.
@@ -1449,6 +1587,8 @@ camps to the desktop again once the next zone shows. A camp the player ended is 
 Enhancement (option `fast_camp`, hailstone.ini `game.fast_camp`, Options > General "Fast Camp", off by default):
 OP_Logout follows OP_Camp at once. A stock EQEmu zone ends a camp cleanly only after its 29 s timer (a GM's at once);
 earlier is a disconnect, leaving the character link dead for `Zone:ClientLinkdeadMS` (90 s by default).
+Servers can suppress the shortcut with `[camping] client_fast_camp = off`, or a server add-on can set
+`HAILSTONE_FLAG_BLOCK_CLIENT_FAST_CAMP` while active. The rule only governs the client's early logout.
 
 Deliberate difference (always on): a mounted player camps from the saddle without sitting; getting off cancels it
 (12683). The original refuses ("You must dismount and be sitting": 12291, or 12292 when sitting). Stock EQEmu's
@@ -1507,9 +1647,14 @@ feet = z - AvatarHeight everywhere:
 A change of the player's AvatarHeight keeps its z (the feet move). At zone-in the player's position is its
 OP_ZoneEntry record's, raised by 2 up to four times while outside the world's regions, else the zone's safe point.
 
-Remote spawns: a moving spawn in flymode 0 is kept at floor + AvatarHeight; one at rest settles onto a floor at most 5
-below or above it (`WorldState::smooth`), so an NPC a poor server map leaves higher stays in the air (see "Grounding
-NPCs").
+Remote spawns: a moving spawn in flymode 0 (or 3) is kept at floor + AvatarHeight; one at rest in flymode 0 settles
+onto a floor at most 5 below or above it (`WorldState::smooth`), so an NPC a poor server map leaves higher stays in
+the air (see "Grounding NPCs"). A flying or levitating spawn (flymode 1, 2 or 5), moving or at rest, is only kept out
+of the floor: it stays at the height its updates give, as the original's Step gives it no gravity (GetEnvCoefficients
+@0x8d09d0 takes gravity in flymode 0, or for a spawn whose +0x90 race check holds). Hailstone's choice: a floating one
+(flymode 4) is kept so too. The original's GetEnvCoefficients puts a mode-4 body's z at the physics manager's floor
+query from 10 under it (or its FloorHeight) at every Step, moving or not; what that answers for another spawn is not
+traced ([docs/unknowns.md](Known-Gaps) "Floating spawns").
 
 #### Stopping
 
@@ -1517,8 +1662,39 @@ Another spawn steps on with its last update's SpeedRun and turn rate while the u
 (AdvanceSpawn). A stand state of sitting (110), looting (105) or lying (115) clears both, so it slides to a stop.
 Checked: PlayerZoneClient::ChangePosition @0x5a0bc0's StopMoving.
 
+In a liquid, a player in fly mode 0, 2 or 5 is stepped with that liquid's acceleration and friction, as the local
+body is; with the ground's, a swimmer ran on about 8.5 times too fast between updates. An NPC keeps the ground's, and
+so does a player in fly mode 1, 3 or 4 (the air's, the same numbers). Checked: Step @0x8d11a0 calls
+GetEnvCoefficients @0x8d09d0 for every spawn; a body in fly mode 0 (+4, PlayerPhysics_SetFlyMode @0x8d0910) in a
+liquid takes the liquid's unless it is an NPC (type 1) for which vf9 @0x59dfe0 holds, and it holds for every spawn
+but the controlled player; levitating (2, 5), a player takes the liquid's and an NPC that is not a mount race the
+air's. Hailstone leaves out zone 222's own water (0.02 and 0.85 for BodyWet 5), a levitating mount-race NPC's liquid,
+and, as for every remote spawn, the run push's vertical part (sin(pitch) x SpeedRun, vf3 @0x8d2040): the vertical
+speed is left to the updates.
+
 The local player's body loses them the same way, and loses SpeedRun when a stun starts (the mount's too;
 `GameConnection::speed_stops`). Checked: CharacterZoneClient::StunMe @0x4432c0.
+
+A deliberate change (hailstone.ini `game.send_stop_at_once`, on by default): the position update that says the player
+stopped (its SpeedRun back to 0 from a moving one) goes out at once, not at the next 280 ms slot the original keeps to
+(DoMainLoop @0x53e0c1). Other clients step the player on at its last SpeedRun until an update says otherwise, so they
+saw it run up to 280 ms past where it stopped and then put it back (seen in game with `/afollow`). The glide to a stop
+after it keeps the interval. Off, the stop waits for its slot as the original's does. It only helps for a player on
+Hailstone; one on the original client still runs past its stop when seen from here.
+
+#### Short movements by other players
+
+A deliberate difference. Hailstone eases a remote player's drawn position toward its predicted position. A quick tap can arrive as a single
+changed position with zero motion. A grounded player on foot can use the eased horizontal movement to play a step
+while settling toward a position update within 12 units of its drawn pose. The animation uses a capped speed for a
+walk or backward walk, depending on the direction. A minimum horizontal correction of 0.18 units filters position
+jitter of one packet increment on each axis. Physics, network reports and footstep timing use the regular movement
+state.
+
+The original plays no step there: unpack_physics @0x4ee6c0 and Handle_OP_ClientUpdate @0x4b3d00 snap the spawn to the
+update and choose its clip from the update's speeds, so a tap with zero motion pops into place standing. The 12-unit
+reach, the 0.18 filter, the 1.5 speed cap and the 45 degree backward cone are Hailstone's own. It changes only looks,
+so it has no option (as with stalled spawns).
 
 #### Stalled spawns
 
@@ -1564,17 +1740,18 @@ or moved); with no floor found, every frame until there is one. Only `display_po
 ring, picking, NPC walls); `position` keeps the server's z for range and melee. When a physics step has just landed a
 spawn on the zone floor, the draw reuses that landing instead of a second zone-mesh query.
 
-#### Riding while illusioned
+#### Riding with classic models and illusions
 
-A deliberate difference: option `illusion_mounts` (hailstone.ini `game.illusion_mounts`, Options > General "Ride
-While Illusioned", on by default). On, no rider's model is checked, local or remote; off, the original's checks apply.
-EQEmu does not check the rider's race. The mount's model must still have a seat: `<rider code>_MOUNT01`,
-`CHEST03_MOUNT01` or a `RIDER` dag (the Skystriders' `mpg.eqg` has `CHEST03_MOUNT01`).
+Hailstone lets players in playable forms ride with either classic or Luclin models, including when Options > General
+"Ride While Illusioned" (`game.illusion_mounts`, on by default) is off. Turning the option on also allows other forms
+to bypass the stock rider checks. With it off, those forms still need to satisfy PlayerClient_AttachRiderToMount
+(game/mounts.cpp): a model with a tunic point (races 1, 367 and 522 pass this check), and no human fallback for a
+mount race. The mount itself needs a seat: `<rider code>_MOUNT01`, `CHEST03_MOUNT01` or its `RIDER` dag.
+Classic player models with no riding animation use a seated pose on compatible skeletons. Models with an authored
+riding animation still use it.
 
-The original's PlayerClient_AttachRiderToMount (game/mounts.cpp) refuses a rider whose model has no tunic point
-(0x58dde0; races 1, 367 and 522 always pass) or is a mount race drawn as the human fallback, which in practice refuses
-an illusioned player: the spell fails with 5524 ("You must have both the Horse Models and your current Luclin
-Character Model enabled to summon a mount.") and the buff is removed.
+If a summon-mount buff ticks before both actors are built, Hailstone waits for actor creation to retry the link.
+This includes the destination zone's initial spawns and a rider whose appearance changes at zone-in.
 
 ## Name sprites
 
@@ -1658,7 +1835,8 @@ Other (22), and keeps 99 user colours (User_1..99). Checked: `CChatWindowManager
   to 95, 397 to Non Melee Hits (40), 398..408 to 97..107. 355, 381 and 384..387 go to Other. (The original sends
   them all to Other in user colour 0's RGB: `GetUserDefinedColor` reads index 0 past 98.)
 - Every colour up to 354 goes where the original sends it: `Chat::NonMelee` (283) to Non Melee Hits,
-  `Chat::DotDamage` (325) and colours below 256 to Other, 348 to Emotes, 349 to Guild.
+  `Chat::DotDamage` (325) and colours below 256 to Other (stock EQEmu's DoT ticks excepted, below), 348 to
+  Emotes, 349 to Guild.
 - The client's own lines keep the original's colours (environmental hits 0x10a / 0x149 / 0x117, deaths 0x116, randoms
   0x11f, interruptions 289, considers); none is extended.
 - The Filters menu is InitContextMenu's for channels 0..56; the extended channels are in an Extended (server) submenu
@@ -1667,8 +1845,27 @@ Other (22), and keeps 99 user colours (User_1..99). Checked: `CChatWindowManager
 - The extended user colours follow the original's rows on the Options Colors page, with Hailstone's defaults; Reset
   Default Colors resets them. `/usercolor` keeps 1..99 (100 a no-op).
 
-Stock EQEmu sends no colour above 340 (`common/eq_constants.h` `Chat`), so on a stock server everything routes as in
-the original; the extension has no switch. The names and meanings of 355..408 are not confirmed ([docs/unknowns.md](Known-Gaps)
+- Channel 108, Plugins and Scripts (`game::kChatChannelCode`), takes lines written by add-ons through `mq.print`,
+  `/echo`, `WriteChatf` or a command's own reply, whatever their colour. Its item is in the Filters menu after
+  System Messages, so the Filters menu's ALL moves it too. It starts on the main window, so nothing moves until
+  the player moves it.
+- When an add-on sends a message to a channel such as raid, group, guild or say, the client's immediate echo follows
+  the same filter as the command typed by hand. For example, the local echo of an add-on's `/rsay` appears in the
+  sender's raid chat tab. An add-on's `/emote` and social emotes (`/wave`, `/bow` ...) echo the same way, in the
+  emote filter's window. Chat hooks retain the echo's add-on origin.
+
+- A stock server's damage over time ticks (a deliberate difference): EQEmu sends each in `Chat::DotDamage` (325),
+  which the original routes to Other, as an OP_FormattedMessage of one of three strings (`zone/attack.cpp`, the buff
+  tick in `Mob::CommonDamage`). Those go by their string instead (`game::chat_channel_of_message`): 9072
+  (YOUR_HIT_DOT) to Your damage over time (77), 13327 (OTHER_HIT_DOT) to Others' damage over time (78), 12954
+  (YOU_TAKE_DOT) to Damage over time received (100), so the Extended (server) Damage Over Time items work on a stock
+  server. The line keeps colour 325, and the chat history keeps the route (`325:77` in its colour column). While
+  such a channel is on the main window, where every channel starts, its lines go where Other Messages (22) goes, so
+  nothing moves until the player moves the Damage Over Time items; choosing the main window for them means following
+  Other Messages.
+
+Stock EQEmu sends no colour above 340 (`common/eq_constants.h` `Chat`), so on a stock server everything else routes as
+in the original; the extension has no switch. The names and meanings of 355..408 are not confirmed ([docs/unknowns.md](Known-Gaps)
 "Chat").
 
 ## Chat keys, the PvP rule set, trade and group invites
@@ -1897,6 +2094,12 @@ pages go to HB_<fileNum>.ini [Hotbuttons] Page<p>.Slot<b>.
 
 #### Tracking
 
+The Tracking window, list and auto update work during the camp countdown. Standing to cancel the camp keeps the
+same list and pending reply. Sending OP_Logout closes the window and retires any pending list.
+RoF2 does the same: `Send_OP_Camp` (@0x5317a0) sits, saves, sends OP_Camp and starts the camp timer without
+touching any window; `CharacterZoneClient::UseSkill` (@0x45b2d0, case 0x35) refuses Tracking only while feigned
+(StandState 'f'); the window goes at `CDisplay::DeactivateMainUI` (@0x4891b0) after OP_Logout.
+
 The reply's entries are ordered by an introsort (insertion sort up to 32, median of nine above 40, heap sort when
 depth runs out) by the ranger's /tracksort order or the reply order, so ties land in a fixed place. The filter sets
 the standard con bit and hides by the con mask and the player / pet / mercenary filters.
@@ -1938,13 +2141,29 @@ last_cast_time).
   0..99; -1 has none). Setting it writes now + delay to both.
 - CastSpell refuses a clicky with 236 while now < that timer; it sets the timer at once for an instant item (cast time
   <= 100 ms).
-- OP_ItemRecastDelay (cast item valid, or the packet's ignore byte) sets the timer; OP_MemorizeSpell 3 sets the cast
-  item's timer = recast + the client time offset, in client-time ms.
+- OP_ItemRecastDelay (cast item valid, or the packet's ignore byte) sets the timer. Hailstone's differences
+  (deliberate, [docs/unknowns.md](Known-Gaps)): the cast item counts only when its recast type is the packet's; during zone
+  departure the packet sets a linked type even without a cast item, since a teleport click can queue the zone change
+  ahead of it; and a server update also rewrites carried items of that type, so an older item timestamp cannot keep
+  the group cooling after the server shortens it.
+- Zone-in: the original copies the profile's 100 type timers; EQEmu writes them as zeros. Hailstone (a deliberate
+  difference) keeps a type timer the server sent this session through a zero until the zone-in inventory arrives.
+  Then each carried item of that type settles it: its header last_cast_time (the latest, if several) is the server's
+  ready time, as stock EQEmu sends it, and 0 once the server cleared it (`Client::ClearItemRecast` sends no
+  OP_ItemRecastDelay), so a cleared timer does not come back. With no such item carried, the kept timer stays.
+  Entering from character select starts with no timers.
+- OP_MemorizeSpell 3 for the item gem starts the cast item's own timer at its listed recast when no timer is active.
+  The original adds the seconds to EQ time (ms); Hailstone keeps it on the Unix clock (a deliberate difference), and
+  only for an unlinked item (type outside 0..99). A linked item's comes from the server's OP_ItemRecastDelay, which
+  carries the recast its focus shortened, so a full-length local timer would outlast it. Spell gem timers stay in
+  client-time milliseconds.
 
 The inventory slot draw (every item slot: `hs.Item` / `hs.BagSlotItem` / `hs.SlotItem` give `cooldown`; inventory hot
 buttons) takes the time left (timer - now). When the button has no cool-down, or its cool-down differs from that time
-by 1000 ms or more, the draw restarts it (or stops it once the time is up).
-The potion belt starts a slot's only while its button has none and the timer is ahead.
+by 1000 ms or more, the draw restarts it (or stops it once the time is up). A shared cooldown can be longer than
+an item's listed delay, so the drawing interval is at least the time remaining. The potion belt starts a slot's
+only while its button has none and the timer is ahead. Modern inventory and bag tooltips and the Gamepad pack's item summary show the
+remaining time for active slots through `cooldownLeftMs` on the item record.
 
 #### Item preview
 
@@ -1989,6 +2208,16 @@ Previews never enter the inventory and no success is reported locally: the serve
 A refusal changes nothing (EQEmu prints "Transfer Failed"). RoF2 clears both selections after sending (`0x6b00b0`).
 Zoning or disconnecting closes the window.
 
+#### Real estate: transferring a plot
+
+The packets and the original's checks are in [docs/protocol/rof2-packets.md](Protocol-RoF2-Packets) "Real estate". The Transfer button (the
+purchase and manage windows, `RealEstatePurchaseWnd` and `RealEstateManageWnd` in `app/lua_ui_realestate.cpp`) asks for a confirmation naming the current target.
+**Hailstone change:** the question keeps that target's spawn id and name, and its Yes sends the transfer only while the
+same spawn, with the same name, is still targeted (`GameConnection::re_transfer`); otherwise nothing is sent and the
+refusal is logged. RoF2's RealEstate_SendTransferPlot reads the target as it is at the Yes, so a target changed while
+the question was up received the plot. Not switchable: sending a plot to a player the question did not name is not
+behaviour worth keeping.
+
 #### Other rules
 
 - Stats-disabled flags (`game::update_stats_disabled`): from the UseItem (0x13) and Ornament (0x15) game features and
@@ -2001,10 +2230,29 @@ Zoning or disconnecting closes the window.
 
 #### Slam
 
-Skill 111, `slam_innate`. A deliberate change: Hailstone takes the innate Slam from the spawn's current race
-(`app::skill_race`), as EQEmu does (Client::OPCombatAbility checks `GetRace()`). The combat lists gain or lose Slam
-with an illusion, and Bash without a shield uses the Slam path; both send `DoAttack(100, 10)`. The original uses the
-profile race (EQ_Character::InitInnates).
+Skill 111, `slam_innate`. The innate Slam (`EQ_Character::InitInnates` @0x44d4d0: slot 11, profile +0x325c, set for
+races 2 / 90, 9 / 92 and 10 / 93) follows the spawn's current race (`app::skill_race`), as in the original:
+`EQPlayer::SetHeights` (@0x5a3f40) reruns `InitInnates(GetRace())`, keeping only slot 10 (regeneration), and
+`EQPlayer::do_change_form` (@0x596b20) and `EQ_Character::eqspa_change_form` (@0x43e2a0) call it on a change of
+form. EQEmu also checks `GetRace()` (Client::OPCombatAbility). The combat lists gain or lose Slam with an illusion,
+and Bash without a shield uses the Slam path; both send `DoAttack(100, 10)`.
+
+The Combat skill picker and the Ability Book list Slam on the innate slot alone (`has_innate_slam`), as
+`CSkillsSelectWnd::SetTypesToDisplay` (@0x756ce0) does: it checks no Bash, so a 90, 92 or 93 form without the Bash
+skill sees Slam too, and its use is refused (below). Hailstone's UI dims a saved Actions or hotbar Slam button, which
+then does nothing, while the current form cannot use Slam (`can_slam`: the innate slot, plus Bash for 90, 92 and 93),
+and it works again as soon as the form can.
+
+That attack still goes through `CanUseCombatSkill` (@0x5a2f10), which lets Bash pass without the skill or a shield
+only when the spawn's `GetRace` (vtable +0x88, 0x58b4e0: the raw race an illusion sets) is 2, 9 or 10. The citizen
+races 90, 92 and 93 have the innate Slam but not that pass, so in the original their Slam needs Bash and a shield.
+
+A deliberate change: Slam never needs a shield. Under a 90, 92 or 93 form Hailstone's Slam (and Bash, which
+goes the Slam way there) needs only the Bash skill (`can_use_combat_skill(..., slam)`): a character with the skill
+slams shieldless, one without it sends nothing. That is what stock EQEmu accepts: `Client::OPCombatAbility` bypasses
+the skill check only for races 2, 9 and 10 by `GetRace()` and checks no shield (it uses one only for the damage).
+Bash by a form without the innate Slam keeps the original's rule: a shield in the secondary slot, one of the primary
+items 11050, 10099 and 14383, or a two-hander (item type 1, 4 or 35) with SPA 226, else 12394.
 
 #### More Hot Button States
 
@@ -2200,6 +2448,15 @@ The periodic update drives the timed mechanics. It and UseSkill send uninitialis
 Without the game folder's BaseData.txt row for the character the ticks wait. The server's HP, mana and endurance
 updates overwrite the pools whenever they come; the ticks move them on in between, as in the original.
 
+Hailstone caps the mana predicted by the six-second tick at the maximum from the player's latest `OP_ManaUpdate`.
+Until the server sends a maximum, the tick uses the client formula. Mana vitals supplied by a server extension still
+take priority. The Character diagnostics still compare the client formula with the server's reported maximum.
+
+Hailstone lets the HP predicted by the six-second tick reach a maximum past RoF2's 10M formula cap the same way: a
+maximum the server sends in `OP_HPUpdate` raises ModifyCurHP's ceiling when it is the larger, so a heal at full
+health keeps the pool the server gave whole. A stock maximum (at most the formula's 10M) clamps as the original's
+does.
+
 #### Held buff countdowns
 
 A countdown is held while:
@@ -2239,8 +2496,9 @@ Tests: `tests/passage_of_time_test.cpp`, `tests/ability_commands_test.cpp`.
 #### Eye control
 
 SPA 67 acquires an Eye summon named from the first 24 bytes of the player's name. Its view and control are separate
-from the body, which keeps gravity, air and environment damage; the Eye sends its own spawn ID's movement. Fade,
-despawn, death and zoning restore control. Once held, control stays while that spawn lives.
+from the body, which keeps gravity, air and environment damage. The Eye sends movement under its own spawn ID.
+The passive body reports zero run speed so observers and autofollow see the caster at the body's position.
+Fade, despawn, death and zoning restore control. Once held, control stays while that spawn lives.
 
 Mouse look and the gamepad's right stick use the Eye's posture for turning, so you can steer a standing or
 crouching Eye while your character sits. Stun still blocks turning. This follows `CEverQuest::ProcessControls`
@@ -2450,6 +2708,8 @@ The blood spurt (`PlayerClient_SpawnBloodSpurt` @0x58f1c0) goes with the player'
 
 Classic (WLD) models take old-style numbers (C01..T09), with the old-style movement and idle choice, the sitting
 substitutions, the replacement for a missing clip, and a 100 ms cross-fade.
+For classic movement, Hailstone treats one-frame walk and run clips as missing so the animated gait can take over.
+South Karana's classic gnolls use their run clip while walking because their walk clip is a single pose.
 
 New-style models (EQG races) take sequence codes 0x4f..0xb6 (old-style numbers go through the old-to-new map), with
 the movement selection while moving, the idle choice while still, and the track search:
@@ -2589,7 +2849,8 @@ Which group plays what:
     or NPC bodies.
   - Full remote collision correction and the physical-radius gap remain open.
 - Other spawns' FeetWet / BodyWet (+0xa1 / +0xa2) are probed with each step (`WorldState::smooth`), so they swim and
-  tread water.
+  tread water. A swimming player's depth comes from position updates, including at the surface when only its feet
+  are wet and the floor below would put its body underwater.
 
 ## Character appearance
 

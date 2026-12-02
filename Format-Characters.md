@@ -494,6 +494,16 @@ UpdateNewArmorSlot.
 They are made when the spawn arrives and again when the group or raid changes; a change the active filter does not
 see rebuilds nothing.
 
+The filter starts as the game folder's `eqclient.ini` `[Defaults] ActorNewArmorFilter` (default 24: every player
+and NPC shown). Options > Display > "Hero's Forge Armor" (both packs) offers the original Display page's nine
+choices — None, Me, My Group, My Raid, All PCs, Me + NPCs, Group + NPCs, Raid + NPCs, All
+(`game::kHeroForgeArmorFilters`, the original's table at 0xb39298: 0, 1, 3, 7, 8, 17, 19, 23, 24) — and keeps the
+picked mask in `hailstone.ini` (`display.hero_forge_filter`), over the `eqclient.ini` value from then on. The
+original writes the choice back to `eqclient.ini`; Hailstone does not, since the game folder is read-only. The
+window opens on the choice equal to the filter in force, else (a Hailstone extension) the one it draws as, else
+All, as the original's FilterChoice falls back (`game::hero_forge_armor_index`); a change takes effect at once,
+re-dressing the spawns it draws differently.
+
 `OP_Illusion` applies decoded Drakkin heritage, tattoo and detail changes. Zero resets a feature and the omitted-value
 sentinel keeps it.
 
@@ -524,9 +534,16 @@ illusion ([docs/unknowns.md](Known-Gaps)).
   be a look only this player sees, and only until the next zone.
 - **Heads.** The head of a PC-model race shows its armour only with spawn bit 23 (show_helm) set. Head material 7 is
   drawn as 2.
-- **Robes:** chest 10–16. Arms and wrists then show the chest's material. On a Luclin model they also take the chest's
-  tint and hero's forge flag, and a Froglok's legs do the same (`PlayerClient::HandleMaterialEx` @0x594e50;
-  `game::luclin_armor_slot`).
+- **Robes:** chest 10–16. Arms and wrists then show the chest's material. On a Luclin model they, and a Froglok's legs,
+  are dressed with the actor's chest record (`PlayerClient::HandleMaterialEx` @0x594e50; `game::luclin_slot_dress`):
+  the material the chest was drawn in, which `ActorClient::SwapBodyMaterial` @0x4099f0 recorded (a forge chest's new
+  armour type, not the material as sent), the chest's recorded tint, and the chest's hero's forge id as the chest's
+  own step left it (none when filtered), so they are untinted with it. The robe test there reads that record too. A worn robe also suppresses the arms, wrists, legs and feet pieces in
+  `ApplyArmorTexture` / `UpdateNewArmorSlot` (the robe mesh covers them). Their robe test reads the chest material
+  `SwapBodyMaterial` recorded, which `HandleMaterialEx` chose: on a Luclin or new-style model a chest with a hero's
+  forge id and the filter clear is drawn in the record's +0x10 new armour type (EQEmu sends 0), so a robe-material
+  chest under a forge chest is no robe and the forge arms and legs show; a +0x10 of 10–16 is one (`robe_worn` in
+  src/game/actor_look.cpp). Filtered, or on a classic model, the id is dropped and the chest's own material decides.
 
 #### Classic (WLD) dressing
 
@@ -562,6 +579,21 @@ grip space; skeletal ones are baked in their rest pose.
 - Matching is exact (`find_bone`, so `HAIR_POINT` is not `R_POINT`).
 - EQG models use `ARMR_WEAP`, `ARML_WEAP`, `ARML_SHLD` and the bone's bind matrix.
 - Items are not tinted (`itmt.ini[Primary/SecondaryTintIndex]` is not read).
+
+The client sets the held models itself after its own inventory moves, as the original does; each is a
+`SetHeldModel` that sends `OP_WearChange` (below), so the other players see the change:
+
+- A move through possessions slot 11, 13 or 14 (`ItemGlobalIndex_IsWeaponSlot` @0x694020) calls
+  `PlayerClient::DoItemSlot` @0x593680 with that slot (`net::GameConnection::do_item_slot`). For 13 or 14 it sets 7 to
+  the primary and 8 to the secondary ("0" for an empty hand), then 8 to the range item when both hands are empty. For
+  11 it sets 7 to "0" and 8 to the range item, or, with no range item, 7 and 8 to the primary and the secondary. It
+  sets nothing for 13 or 14 while the player's animation is 9, which Hailstone does not model ([docs/unknowns.md](Known-Gaps)).
+- A bandolier set (`PcZoneClient::BandolierSwap` @0x585aa0) moves the items, sets 7 and 8 the same way (with both
+  hands empty, 7 "0" and 8 the range item), and then sends `OP_Bandolier`.
+
+Inventory changes the server makes (an item packet, a summoned item) change only the local model. Stock EQEmu's own
+moves send no held models (`Client::SwapItem` broadcasts only the armour slots; `Client::SetBandolier` sends none),
+so these packets are the only way the other players learn of the change.
 
 The local player's ranged attack changes the held models as the original does. `PlayerZoneClient::DoAttack`
 @0x5a5000 for the range slot (after another kind of attack) sets 7 and 8 to "0" and 8 to the range item;
@@ -616,7 +648,14 @@ shields, among them most of the fixed list's, but not IT11004..11012 or 11014..1
 #### Tints
 
 RGB 0 becomes white, so black means untinted. Armour colours are `RGB | 0xff000000`; hero's forge pieces are
-untinted. Classic models draw `lit × Tint.rgb`.
+untinted, and so is the body slot under a forge id the filter lets through, drawn in the record's +0x10 new armour
+type, whether or not the id has a tag for the model (`HandleMaterialEx` @0x594e50 passes "no tint" for any id it
+keeps, and `SwapAllBodyMaterials` @0x40bf80 redraws from that record). A piece the filter hides has its id dropped,
+so the slot keeps its own material and tint (the legs have no classic piece, so the body material itself is the
+pants there). A Luclin body variant with no Luclin material definition resolves by name through the other
+archives' definitions (male Half Elf plate shins: `HAMLG0303_MDF` exists only as a classic BMP definition in
+`global_chr`), as the graphics DLL's by-name resources do; which one wins when both a Luclin and a classic
+definition share a name is not confirmed ([docs/unknowns.md](Known-Gaps)). Classic models draw `lit × Tint.rgb`.
 
 #### Drakkin and other new models of classic races
 
@@ -673,7 +712,9 @@ positive Number), so a forged file in a server's asset folder cannot make it fil
 
 #### Building appearances off the main thread
 
-Appearances are cached per model and appearance key in the library (geometry) and per mesh on the GPU. A new one is
+Appearances are cached per model and appearance key in the library (geometry) and per mesh on the GPU. The
+library's cache keeps what an actor still wears: once it holds 512 looks, the meshes only it holds are dropped (and
+dressed again if asked for), and the next sweep waits until it holds twice what was left. A new one is
 built on the renderer's worker thread (`core::LatestJobs`: the dress, vertices, textures decoded, Luclin layers
 composited, mips), and applied on the main thread in `prepare_spawns` within a frame budget (`set_build_budget_ms`:
 4 ms in the open, 100 ms behind the loading screen; the first of a frame is always applied).
@@ -772,7 +813,10 @@ Materials map to passes like zone materials (`render/material_state.h`):
 
 - Back faces are culled (WLD fronts clockwise, EQG counter-clockwise in this frame; two-sided materials not culled).
 - Cross-fades last 100 ms, 175 ms into P01/O01.
-- Fog matches `zone.frag`. A soft key light (0.8 + 0.25·N·L) keeps bodies readable while the zone is full-bright.
+- Fog matches `zone.frag` for opaque and alpha-blended actors. For additive actors, fog and underwater absorption
+  attenuate the material's colour. Fog colour, underwater shafts and the rain sheen would show the edges of dark
+  additive textures, such as the faerie dragon's wing cards, so the additive pass omits them.
+- A soft key light (0.8 + 0.25·N·L) keeps bodies readable while the zone is full-bright.
 
 #### Animation choice
 

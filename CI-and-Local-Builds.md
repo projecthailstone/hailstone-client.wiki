@@ -3,17 +3,35 @@
 # Continuous integration and local builds
 
 GitHub Actions runs checks only (`.github/workflows/ci.yml`), on every push to `main`, `cloud/**` or `claude/**` and
-on pull requests to `main`:
+on pull requests to `main`. Each job runs one group of `tools/checks.sh` (`tools/checks.sh <group>`; with no group,
+all of them), so the same checks run locally and in `tools/premerge.sh` ("Before a merge" below). A new check goes
+into `tools/checks.sh`, not into the workflow alone.
 
 - `core-names`: `tools/check_core_names.py` checks that the client's sources name no server outside comments. Lua
   long strings and C++ raw strings count as code, and Objective-C++ and the ini, JSON and text files under those
   folders are scanned too.
   - The old names pass only in their own spellings (`nmsc`, `nmsc_`, `nmsc::`, `NMSC_`, the SDK's `Nmsc<Word>`,
-    `nms-client`), so `NMSChat` or `kNmsCombatOp` fails (tests/server_tools_test.cpp).
+    `nms-client`), so `NMSChat`, `kNmsCombatOp`, `HSNMS_OP` or `kHSNMSFlag` fails (tests/server_tools_test.cpp).
+  - A digit separator (`1'000`) opens no character literal, so a comment after it is still one.
+  - The build files and `tools/` are not scanned: `CMakeLists.txt` names the NMS plugin's clone on purpose
+    (`plugins/nms`, `HAILSTONE_NMS_*`), to build and test it beside the client.
   - The one exception, let through by file and exact line shape: the updater's table of files old releases shipped
     under `plugins/nms/` (`retired_release_files()` in `src/app/update_install.cpp`).
-- `wiki`: `tools/sync_wiki.py --check`. Every document of `docs/`, `CONTRIBUTING.md` and `server/README.md` has a
-  wiki page, and no link points at a missing file ([docs/wiki.md](Wiki)).
+- `layers`: two debts whose lists only shrink, and `tests/test_debt_checks.py`, the tests of both scripts.
+  - `tools/check_layers.py`: no source under `src/` includes a header from a higher row of the layers
+    ([docs/plan.md](Plan) "Architecture"). Comments do not count. The upward includes made before the check are listed in
+    `tools/data/layer_exceptions.txt`, `<file> <header>` per line. An include not listed fails, and so does a listed
+    one that is gone: a fix removes its line (`tools/check_layers.py --update` removes every such line and never adds
+    one). A new folder under `src/` fails until it is given a row.
+  - `tools/check_path_strings.py`: `path::string()` and `generic_string()` throw on Windows for a character the ANSI
+    code page lacks (`core/path_utf8.h`). The calls already there are counted per file in
+    `tools/data/path_string_counts.txt`. A file with more fails, and a file with fewer fails until its count is
+    lowered (`--update` lowers counts and never raises one).
+- `wiki`: the documents the wiki is built from.
+  - `tools/sync_wiki.py --check`. Every document of `docs/`, `CONTRIBUTING.md` and `server/README.md` has a wiki
+    page, and no link points at a missing file ([docs/wiki.md](Wiki)).
+  - `tools/check_unknowns.py`: every entry of [`docs/unknowns.md`](Known-Gaps) has exactly one of the tags `player`, `server` or
+    `trace` right after its bold name (the file's header), and `tests/test_check_unknowns.py`, the script's tests.
 - `ui-api`: the shared UI contract's generated files are fresh.
   - `tools/migrate_ui_api.py --check` (the shipped packs call `hs.UI`) and its `--mock-adapter --check`
     (`tests/lua_ui_api_mock.lua`).
@@ -23,15 +41,27 @@ on pull requests to `main`:
     (`tests/test_migrate_ui_api.py`, `test_gen_ui_api_docs.py`, `test_make_addon_ui.py`,
     `test_make_addon_autoload.py`).
   - `tests/test_make_update.py`: `tools/make_update.py` keeps out of a package exactly the paths the client's
-    `is_player_path` refuses.
+    `is_player_path` refuses, and refuses a binary without the release key; `release_options.sh` names that key.
   - `tests/test_release_tools.py`: the release packers' versions, names and contents (`tools/make_addon.py` and
     `tools/make_update.py`).
+  - `tests/test_perf_track.py`: `tools/perf_track.py` reads the client's `bench:` line and flags a rise against the
+    last nights only past both of its thresholds ("Nightly performance").
 
 One workflow builds: `.github/workflows/macos.yml` ("macOS arm64" below), for the platform Linux cannot build,
 started by hand or by a push to a `macos/**` branch.
 
 Everything else is built and tested on the developer's machine, to save Actions minutes (the old build legs are in
-the workflow's history). Before a merge to `main`:
+the workflow's history), or on a maintainer's machine registered as a runner ("Self-hosted build" below).
+
+## Before a merge
+
+Run `tools/premerge.sh` in the branch's worktree with its changes committed. It runs `tools/checks.sh`, configures
+the build directory if it is new (`--build-dir`, default `build`), builds with up to 20 jobs (`--jobs` or
+`HAILSTONE_JOBS`), runs `hailstone_tests` through `ctest`, and ends with `premerge: passed on <commit>`. With
+uncommitted changes it says so and exits 1, since the commit it names is not what was tested. It also says when
+`EQ_GAME_DIR` or `HAILSTONE_VECTORS_DIR` is unset, as those tests then check nothing.
+
+It covers the Linux row of the table below. The other rows, the sanitizer build and live sessions stay separate:
 
 | Platform | How | When |
 |---|---|---|
@@ -42,7 +72,8 @@ the workflow's history). Before a merge to `main`:
 Releases are built the same way ([docs/updater.md](Updater#making-a-release) "Making a release"):
 
 - Linux in the `hailstone-linux-build` container (Ubuntu 24.04, so the client runs on 24.04 and newer); arm64 in the
-  same image built for arm64, under QEMU (`tools/docker/build.sh linux-arm64`).
+  same image built for arm64, natively on an arm64 machine (`tools/docker/remote_build.sh`, "Builds on another
+  machine" below) or under QEMU (`tools/docker/build.sh linux-arm64`).
 - Windows with MSVC under Wine.
 
 Run the sanitizer build (`-DHAILSTONE_SANITIZE=ON`, [docs/hardening.md](Parser-Hardening)) and clang-tidy (below) by hand too, and keep
@@ -62,6 +93,16 @@ the code building with Clang and Apple Clang (AGENTS.md's portability rules).
 - With `EQ_GAME_DIR` unset or empty, the tests that need an installed RoF2 game are skipped where they are marked
   `doctest::skip`, and elsewhere return early and pass without checking anything (`tests/game_files.h`,
   `hailstone::test::game_dir()`). Run them with it set.
+  - Any game folder may be set, a live install too. A test whose file the folder lacks (a live install has no
+    `bazaar.s3d` or `velketor_chr.s3d`) prints a `MESSAGE` and returns (`hailstone::test::game_file()`); it never
+    fails or throws for that.
+  - Some checks pin exact values (record counts, texture names, string wording) taken from one folder, the NMS
+    server's client folder. They run only when `hailstone::test::reference_folder()` recognises it, by its
+    `gequip_nms.s3d`; elsewhere a `MESSAGE` says what was not checked. Every folder gets the general checks
+    (non-empty, well-formed, in range). The pinned checks are in `appearance_test.cpp` (GUS textures),
+    `eq_strings_test.cpp`, `eqg_test.cpp` (Crescent Reach counts), `environment_presets_test.cpp`,
+    `fellowship_categories_test.cpp`, `particles_test.cpp`, `spells_test.cpp`, `texture_test.cpp` (badge
+    rectangles) and `ui_more_windows_test.cpp`.
 - `ctest --test-dir build -j <n>` runs `hailstone_tests` as 8 parts at once (`HAILSTONE_TEST_SHARDS`, a CMake
   setting; 1 registers the single test it was before). Each part is the same executable with
   `HAILSTONE_TEST_SHARD=<k>/<n>` set: it shuffles doctest's list with a fixed seed, so the slow UI pack cases spread
@@ -95,6 +136,7 @@ Each fix left behaviour unchanged; they explain rules in AGENTS.md.
 | MSVC under Wine | Recorded vectors CSpellBookWnd::GetSpellMemTicksLeft: `calc_dex() + calc_int()` called INT first | the calls as separate statements, in the original's order; the other query calls an operator or argument list ordered too |
 | MSVC under Wine | "http_get: cancelled ends a transfer stalled waiting for the answer" takes about 21 s (note 2) | not a client fault (note 2) |
 | MSVC under Wine | The build stops for good at `hailstone_engine.lib` (note 3) | `CMAKE_NINJA_FORCE_RESPONSE_FILE` when building for Windows on another host: the objects go in a response file |
+| MSVC under Wine (the release containers) | Now and then a large build stops with an internal compiler error (C1001, in `p0io.c`) and LNK1104 on an object, at a different file each time; the same build carried on passes | not a client fault; it came with 20 jobs, not with build.sh's default 8. `tools/nightly.sh` builds Windows with 8 and tries a failed package build once more |
 | MSVC under Wine | 33 shared-cache, mapped-archive and animation tests: the cache never mapped (note 4) | `platform/shared_file.cpp` accepts a LocalSystem entry beside the user's (note 4) |
 | Linux, Windows | CI set-up only (SDL3 dev packages; the glslang asset name and executable name) | see the workflow |
 
@@ -112,16 +154,232 @@ Notes:
    checks that a leaf granting Everyone is still refused. Wine also reports a DACL set on an existing folder from
    its Unix mode, so a test that needs one sets it when it creates the folder.
 
+## Self-hosted build
+
+`.github/workflows/build.yml` runs `tools/premerge.sh` on pushes to `main`, on pull requests to `main` and by hand,
+on a self-hosted runner labelled `hailstone` (with `self-hosted`, `linux`, `x64`). It stays off until the repository
+variable `HAILSTONE_SELF_HOSTED` is `true`, since a job with no runner waits in the queue for good.
+
+- The runner runs whatever code it is handed, so the workflow takes pull requests only from this repository's own
+  branches, which need write access. A fork's pull request skips the job, and nothing uses `pull_request_target`. Keep
+  the repository's Actions setting that asks for approval of outside contributors' workflows.
+- The build directory is `~/.cache/hailstone-ci/<runner name>/build`, outside the workspace that checkout cleans, so
+  builds are incremental. `HAILSTONE_JOBS` in the runner's environment (its `.env` file) sets the job count, 20 by
+  default.
+- `EQ_GAME_DIR` and `HAILSTONE_VECTORS_DIR` can be set in the runner's `.env` too; without them those tests check
+  nothing, as locally. The server plugins' clones (`plugins/nms`, `plugins/projecttriune`) are not checked out, so
+  their tests do not run there.
+- To set one up: in the repository's Settings, Actions, Runners, add a Linux x64 runner. Follow GitHub's commands as
+  an unprivileged user with the build tools installed (the "Linux" row of the table above), give it the `hailstone`
+  label, and run it as a service (`./svc.sh install`). Then set the variable under Settings, Secrets and variables,
+  Actions, Variables.
+
+## Live smoke tests
+
+`tools/live_smoke.sh HOST[:PORT] USER PASS CHARACTER [script ...]` plays each `tests/live/*.quest` with
+`playprobe --quest` (`tools/quest_probe.h`, which lists the steps) against a test server, and prints a PASS or FAIL
+line for each. It exits 1 when any fails. The scripts need a GM character (they use `#zone`, `#goto`, `#summonitem`,
+`#damage`, `#spawn`, `#npcloot` and `#nukebuffs`) and a stock PEQ database. `EQ_GAME_DIR` must be set; `PLAYPROBE`
+picks the binary (default `build/playprobe`) and `LIVE_SMOKE_LOGS` the log folder (default
+`build/live-smoke/<time>`).
+
+- `zoning.quest`: after each zone-in the client's possessions match the server's; `#goto` moves within a zone.
+- `items.quest`: a summoned item reaches the inventory and stays after a zone-in.
+- `npc.quest`: hail a guard, trade an item to an NPC `#spawn`ed for it (it hands the item back), kill that NPC. The
+  trade is not with a guard: they patrol, playprobe sees a walking NPC only at its updates (about 50 units apart, as
+  it does not step spawns between them), and the client cancels a trade whose partner walks out of reach.
+- `combat.quest`: `#spawn` an NPC and give it an item to drop (`#npcloot add`), kill it with auto attack and loot
+  the item. The melee step passes only when the server reports our hits (OP_Damage from us to it, or the killing
+  blow in OP_Death) and it dies. An NPC flees at low HP faster than the runner's `#goto` can follow, so one that
+  runs after our hits landed is finished with `#damage` beside it.
+- `spells.quest`: clear the buffs (`#nukebuffs`), memorize Courage, cast it on ourselves, see the buff arrive and
+  click it off (OP_BuffRemoveRequest, answered by the server); memorize Yaulp, cast it and wait for the server's fade
+  (OP_Buff, about 24 s on); memorize Strike and cast it on a spawned NPC. A cast passes when the server lands the
+  spell (OP_Action from us with its id) without an interrupt. A fizzle is the server's dice, not a fault (a low level
+  caster fizzles often), so the step casts again, up to 5 casts in all.
+
+`spells.quest` is played as a second character, `LIVE_SMOKE_CASTER`: a GM cleric of any level on the same account
+(the script scribes its three level 1 spells with `#scribespell` when the book lacks them). Without it the script is
+skipped, with a `SKIP` line, not a failure. Each memorize forgets the spell first where it is already memorized, so
+the memorize always runs; gem 8 is used and keeps the last spell. Scripts are marked for the caster with a
+`# live-smoke: caster` line.
+
+`items.quest`, `npc.quest` and `combat.quest` end with `#nukeitem` on the item they summon or loot, and check that
+the client saw it go, so nightly runs do not fill the character's bags.
+
+The runner waits 20 seconds between scripts (`LIVE_SMOKE_PAUSE`), so the last script's zone has shut down, and
+gives each playprobe 480 seconds (`--seconds`); a run still going then camps out all the same. A script that ran no step never reached the world (the server refused the login, or answered "That zone is not available"
+while the last script's zone shut down): it is played once more after 30 seconds, and its line says so.
+`tests/test_live_smoke.py` checks the runner against a stand-in playprobe (CI's checks run it).
+A script starts with `zone <name>`, which passes at once when the character is already there, so it does not
+depend on where the last session ended. Scripts and the runner name no server, account or password: pass them on the
+command line. A run camps out to the desktop when its steps are done, so the character is not left link-dead. The
+nightly run plays them when a test server is set ("Nightly run" below); they are the scripted part of the 0.10 live
+checklist ([docs/todo.md](To-Do)).
+A failure is a lead, not proof of a client bug: check the server's log and state too.
+
+## Nightly run
+
+`tools/nightly.sh` runs what a normal run leaves out, on `origin/main`, and is meant for a timer on a maintainer's
+machine:
+
+1. The sanitizer build (`HAILSTONE_SANITIZE`, [docs/hardening.md](Parser-Hardening)) and every `hailstone_tests` case, with
+   `EQ_GAME_DIR` and `HAILSTONE_VECTORS_DIR` set, so the tests that otherwise pass without checking anything check
+   something.
+2. The libFuzzer targets (`HAILSTONE_LIBFUZZER`, Clang; [docs/hardening.md](Parser-Hardening)), all at once, one core each, for
+   `--fuzz-seconds` (default 1800). Their corpora are kept between nights, and a crash's input is kept for the morning.
+3. With a test server set, the live smoke tests ("Live smoke tests" above), played by the sanitizer build's
+   `playprobe`. A sanitizer report in a script's log fails it too.
+4. The performance scenes ("Nightly performance" below): reported, never a failure.
+   Then the forced GPU fallbacks ("Nightly GPU fallbacks" below): a validation error fails the night.
+5. With `--publish`, and only after a night with no failure, the nightly build ("Nightly builds" below).
+6. A summary: printed, kept in the night's log folder, and posted to Discord when a webhook is set. The posted text
+   names no local path; after a publish it ends with the release's link.
+
+It exits 1 when a step fails. Options: `--fuzz-seconds N`, `--jobs N` (default 20, also the package containers' CPU
+limit), `--no-fuzz`, `--no-live`, `--no-perf`, `--no-gpu-fallbacks`, `--no-post`, `--package` (step 5 without the
+upload), `--publish`, `--ref REF`.
+
+- Settings go in `${XDG_CONFIG_HOME:-~/.config}/hailstone/nightly.env`, which it sources: `EQ_GAME_DIR`,
+  `HAILSTONE_VECTORS_DIR` and, optionally, `HAILSTONE_NIGHTLY_WEBHOOK` (a Discord webhook URL) and the live smoke
+  tests' server and GM character (`HAILSTONE_LIVE_SERVER=HOST[:PORT]`, `HAILSTONE_LIVE_USER`,
+  `HAILSTONE_LIVE_PASSWORD`, `HAILSTONE_LIVE_CHARACTER`, and `HAILSTONE_LIVE_CASTER` for the caster), and
+  `HAILSTONE_NIGHTLY_ARM64_HOST=user@address` for the Linux arm64 package ("Nightly builds" below). Never commit
+  them. The summary names none of the server
+  settings.
+- Everything it writes is under `${XDG_CACHE_HOME:-~/.cache}/hailstone-nightly`: the checkout it tests (a detached
+  worktree of the repository, reset to the ref each night and cleaned of all but its build folders and the
+  containers' compiler caches in `.docker/`), the corpora (`corpus/<target>`), crash inputs (`crashes/<target>`),
+  the performance history (`perf.csv`) and a log folder per night (`logs/<time>`, with `summary.txt`).
+- The server plugins' clones join the build when the main checkout has them. A lock keeps two runs apart.
+- A crash input replays with `build-fuzz/<target> <file>` in the checkout.
+
+### Nightly performance
+
+`tools/perf_track.py` runs a Release build of the client (`build-perf`, target `hailstone`) with `--bench`
+([docs/dev-ui.md](Developer-UI#the-performance-window) "The performance window") in fixed scenes and keeps one row per scene and night in `perf.csv`:
+
+- `viewer:<zone>`: the zone viewer at the zone's start point, at noon, without sound, with the client's default
+  lighting (`--lighting modern`: the viewer's own default draws no shadows and takes a tenth of the time), for each of
+  `--zones` (default `qeytoqrg`, `qeynos2`, `gfaydark`, `poknowledge`). No server: the zone's renderers alone.
+- `client:<zone>`: with a test server set, the client logged in as the live smoke tests' character, timed where the
+  character stands once the zone has settled (after the live smoke tests, the zone their last script left). Its rows
+  are named by the zone, so nights in different zones are not compared. Each run camps out to the desktop when done
+  and the next starts at once; a run without a result is tried once more (a second login of the same account from
+  elsewhere ends the older session, see `run_client`).
+
+Each scene runs once uncounted (the first run after a build fills the pipeline and terrain caches and was a quarter
+slower), then three times at 1920x1080 with `--no-vsync`, 600 frames each in the viewer and 3000 in the client, and
+keeps each measure's median. The
+window is SDL's offscreen video driver (Vulkan's `VK_EXT_headless_surface`): the timer's service has no display, and
+a compositor's pacing would differ from night to night. Its settings are the build tree's own `hailstone.ini`
+([docs/layout.md](Folder-Layout)), not the player's.
+
+Each scene's mean and p99 frame time, resident memory and GPU allocations are compared with the median of its last
+seven nights (none before three). The client scene's frame times are only recorded: on one build they ran from 3 to 7
+ms mean in four runs (spawns walking through the view), against about 10 % in the viewer and 1 % for memory, so the
+client scene is flagged on memory alone. A rise past both a share and an amount (mean: 10 % and 0.25 ms; p99: 15 %
+and 0.5 ms; resident: 5 % and 48 MiB; GPU: 5 % and 32 MiB) is a `REGRESSION` line in the summary. It does not fail
+the night or hold back the packages: frame times are noisy, and a rise is a lead to look at. A night with no scene
+measured fails. Frame times compare only on one machine with one driver: a new GPU, driver or kernel moves them all,
+so read the CSV's history around such a change.
+
+Run it by hand with `tools/perf_track.py --hailstone build-perf/hailstone/hailstone --csv /tmp/perf.csv` (and
+`--live HOST[:PORT]` with `HAILSTONE_LIVE_USER`, `_PASSWORD` and `_CHARACTER` in the environment). `--display` uses
+the desktop instead of the offscreen driver; don't mix such rows with the nightly's.
+
+### Nightly GPU fallbacks
+
+The paths only a weaker GPU takes ([docs/graphics.md](Graphics) "Forcing the GPU fallbacks") are drawn on the nightly machine's
+GPU: the Release zone viewer (`build-perf`) in `qeytoqrg` at noon with modern lighting, 300 frames on the offscreen
+driver with `--validation`, once with nothing forced and once with each word of `HAILSTONE_GPU_FALLBACKS` alone
+(`all` is not run: each word's errors are named apart). Each run's log is `logs/<night>/fallbacks/<word>.log`.
+
+- A validation error (`[error] vulkan:`) or a run that does not end by itself fails the night and names the word.
+- Validation warnings (performance hints among them) are counted in the summary, not failed.
+- A word this GPU cannot force (`depth-d24` on AMD) is named in the summary; its run still draws, with the normal
+  choice.
+- Without the validation layer installed the step is noted as not checked.
+
+### Nightly builds
+
+`--publish` builds the Linux x64 and Windows x64 packages as a release is built ([docs/updater.md](Updater#making-a-release) "Making a release":
+`tools/docker/build.sh <platform> --no-test` with `-DHAILSTONE_BROWSER=ON`, then `tools/make_update.py`) and uploads
+them to one rolling pre-release, tagged `nightly`, on GitHub. With `HAILSTONE_NIGHTLY_ARM64_HOST` set, the Linux
+arm64 package joins them, built and tested on that machine ("Builds on another machine" below).
+
+- The version is the release's number with the label `nightly.<date>` (`HAILSTONE_NIGHTLY_LABEL`, which
+  `release_options.sh` resets for a release). SemVer ranks `0.7.3-nightly.20261126` above `0.7.3-beta` and below
+  `0.7.4-beta`, so a nightly's updater offers the next release and never the beta it came after.
+- The updater reads `releases/latest`, which is never a pre-release, so no player is offered a nightly. The upload
+  has no `hailstone-update.txt` and nothing signs it: the downloads and a `SHA256SUMS` file only.
+- The containers do not run the tests (the Linux one cannot run the browser tests, Windows' Wine fails some): the
+  Linux package's `hailstone_tests` run on this machine before the upload, in 8 parts at once. They leave out the
+  cases that start the real CEF helper (`browser host: the CEF helper*`, `browser host: CEF's other processes*`),
+  which time out on some desktops with release builds too.
+- The Linux arm64 package builds on the arm64 machine while the two above build here, with the same options and
+  the same tests (8 parts, without the CEF helper's cases or the game folder), in the release image there. Its
+  summary line gives the test count. Failed tests or a failed build fail the night; a machine that does not answer
+  leaves arm64 out of the night's downloads, with a summary line saying so. Its test logs go to the night's
+  `package-tests-linux-arm64/`, its symbol files beside the others.
+- The Windows package is then started under Wine (a copy, with the night's log folder as its data folder): it logs
+  in to the live smoke tests' server with their character, enters the world and stops after 3600 frames at 60 per
+  second, with a screenshot (`windows.png`). Not reaching the world fails the night. It runs on a 1280x720 screen
+  of its own (`kwin_wayland --virtual --xwayland`), not the desktop's: with the monitor switched off at night the
+  desktop has no outputs and SDL under Wine finds no display. It needs Wine, `kwin_wayland` and the
+  `HAILSTONE_LIVE_*` settings; without them the summary says it was not started. Its Wine prefix is kept in the
+  cache folder.
+- The tests run without the desktop's display (`DISPLAY` and `WAYLAND_DISPLAY` unset), so the browser tests use
+  headless Chromium: CEF's helper can fail to draw on a busy desktop session's display.
+- Each night moves the `nightly` tag to the commit built (a forced update of that one tag, never of a branch),
+  uploads the new downloads, removes the previous night's and rewrites the notes. A plain `git fetch` leaves a clone's
+  old copy of the tag alone; `git fetch --tags` refuses to move it, which is harmless.
+- The Windows package builds with no more than 8 jobs, as a release does: at 20, MSVC under Wine failed most large
+  builds ("Problems the first runs showed" above). A failed package build is tried once more, and the summary says
+  so.
+- It needs `gh` signed in with write access, Docker, and the MSVC install `tools/docker/build.sh windows-x64` uses.
+- `--package` does all but the upload, leaving the zips in the checkout's `release-nightly/`.
+- Each package's symbol files ([docs/hardening.md](Parser-Hardening#crash-reports-from-release-builds) "Crash reports from release builds") go to
+  `~/.cache/hailstone-nightly/symbols/<version>/<platform>/`, not to `release-nightly/`, so they are never uploaded. A
+  night's folder is removed after 90 days.
+
+### The timer
+
+A user timer runs it nightly. Put both files in `~/.config/systemd/user/`, then run
+`systemctl --user enable --now hailstone-nightly.timer`. `Persistent=true` runs a night missed while logged out at the
+next login. `loginctl enable-linger` lets it run while logged out, but the upload then needs a `gh` login that does not
+live in the desktop keyring, which is locked until the user logs in (a `GH_TOKEN` in `nightly.env`, say).
+
+The service has a shell's environment only as set here: add the build settings the maintainer's shell gives, such as
+`Environment=CMAKE_CXX_COMPILER_LAUNCHER=ccache` and `Environment=CMAKE_C_COMPILER_LAUNCHER=ccache`.
+
+```ini
+# hailstone-nightly.service
+[Service]
+Type=oneshot
+ExecStart=/path/to/hailstone-client/tools/nightly.sh --publish
+Nice=10
+
+# hailstone-nightly.timer
+[Timer]
+OnCalendar=*-*-* 03:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
 ## Not covered
 
-- A change merged without the builds above is not built anywhere.
-- Linux arm64 is built only by hand, under QEMU on an x64 machine (`tools/docker/build.sh linux-arm64`, "Builds in
-  containers" below), and only for a release. Its release has been run on one device only: a Qualcomm Snapdragon 8
+- A change merged without the builds above is not built anywhere, unless the self-hosted build is switched on.
+- Linux arm64 is built by the nightly run on an arm64 machine (when one is set), and for a release by hand
+  ("Builds on another machine" below, or under QEMU with `tools/docker/build.sh linux-arm64`). Its tests run there,
+  headless; the package itself has been run on one device only: a Qualcomm Snapdragon 8
   Elite (AYN Odin 3 Max, Kettle Linux, Mesa Turnip). Windows arm64 is not built. macOS arm64 is built only when its
   workflow is started.
 - No macOS build has been run on a Mac with a display; on the runner the window, MoltenVK and the rendering are
   compiled and linked only.
-- Nothing runs against a real game install or a server unless run by hand.
+- Nothing runs against a real game install or a server unless run by hand, or by the nightly run (game install only).
 
 ## Windows builds from Linux
 
@@ -139,7 +397,9 @@ cmake --install build-windows --prefix dist/hailstone            # the client's 
 
 - It needs clang-cl, lld-link, llvm-lib, llvm-rc and llvm-mt (an LLVM install has them) and the build machine's
   glslang for the shaders.
-- RelWithDebInfo writes `hailstone.pdb`; beside `hailstone.exe` it lets a crash report name the function.
+- RelWithDebInfo writes `hailstone.pdb`; beside `hailstone.exe` it lets a crash report name the function. A Release
+  with `-DHAILSTONE_SEPARATE_SYMBOLS=ON` writes it to `build-windows/symbols/` ([docs/hardening.md](Parser-Hardening) "Crash reports
+  from release builds").
 - The tests run under Wine (`wine build-windows/hailstone_tests.exe`, with a `WINEPREFIX` of its own).
 
 The compiler wrapper `clang-cl-xwin.sh` puts the target and the SDK's headers on every compile (CEF's CMake files set
@@ -162,7 +422,8 @@ git clone https://github.com/mstorsjo/msvc-wine ~/opt/msvc-wine-src
 mkdir -p ~/opt/msvc ~/opt/msvc-home
 # once, about 3.3 GB: MSVC 2022 and the Windows SDK, then msvc-wine's wrappers (bin/x64/cl ...)
 docker run --rm -v ~/opt:/opt/host hailstone-linux-build:24.04 bash -c "apt-get update -qq && apt-get install -y -qq msitools \
-    && cd /opt/host/msvc-wine-src && python3 vsdownload.py --major 17 --accept-license --architecture x64 \
+    && cd /opt/host/msvc-wine-src && git checkout -q 514f8ea34842cd6d831804d0e9658d3a32870ae1 \
+    && python3 vsdownload.py --major 17 --msvc-version 17.14 --sdk-version 10.0.26100 --accept-license --architecture x64 \
        --with-asan no --with-atl no --dest /opt/host/msvc && chown -R $(id -u):$(id -g) /opt/host/msvc"
 docker run --rm --user $(id -u):$(id -g) -e HOME=$HOME/opt/msvc-home -v $HOME/opt:$HOME/opt hailstone-msvc-build:24.04 \
     $HOME/opt/msvc-wine-src/install.sh $HOME/opt/msvc
@@ -197,6 +458,11 @@ tools/docker/build.sh all            # the three; --no-test after the platform s
   every build running on the machine within its cores.
 - `CMAKE_ARGS` adds configure options, split at whitespace (an option cannot hold a space), also to an existing
   build folder.
+- Every run configures the build folder again with the release's settings first (`tools/docker/release_options.sh`):
+  Release, the key of `update-key.pub` as `HAILSTONE_UPDATE_KEY`, no sanitizer, `HAILSTONE_ALLOW_IN_EQ_FOLDER` off
+  and the default feed, index and page addresses. `CMAKE_ARGS` comes after them, so it can change any of them, but
+  an option it no longer names does not stay from an earlier run. The script stops when `update-key.pub` holds no
+  key.
 
 #### Images and containers
 
@@ -213,12 +479,30 @@ tools/docker/build.sh all            # the three; --no-test after the platform s
 - Only the Linux test runs drop Docker's seccomp and AppArmor profiles. Chromium's sandbox makes user namespaces,
   which they refuse.
 
+#### Builds on another machine
+
+`tools/docker/remote_build.sh HOST linux-arm64` builds a Linux package natively on another machine over SSH: for
+arm64, minutes on an arm64 machine rather than hours under QEMU. `HOST` is `user@address`, reached with a key; it
+needs git, rsync and rootless podman, nothing else.
+
+- It pushes the checkout's `HEAD` to `~/hailstone-remote/src` there (a clone kept between runs, with its build folder
+  and ccache), so any commit builds, one GitHub lacks too.
+- It builds the release image there from `tools/docker/linux.Dockerfile` and runs `linux_build.sh`,
+  `hailstone_tests` (8 parts at once, without the game folder or the cases that start the real CEF helper; `--no-test`
+  skips them) and the install in it, as `compose.yaml` runs them: the checkout at its own path, as its owner, the
+  tests unconfined.
+- The install comes back to `dist/<platform>/hailstone`, ready for `tools/make_update.py`, the symbol files to
+  `SYMBOLS_DIR` and the test logs to `REMOTE_LOGS`. `CPUS` (default: the machine's cores, at most 20) and
+  `CMAKE_ARGS` work as for `build.sh`.
+- It exits 3 when the machine does not answer, 2 when tests fail and 1 for anything else.
+
 #### Windows and other platforms
 
 - Windows uses an existing msvc-wine install, read-only: `MSVC_DIR`. By default that is `~/opt/msvc` when it has
   `bin/x64/cl` (the install above), else `.docker/msvc`.
   - With none there, `MSVC_ACCEPT_LICENSE=1` accepts Microsoft's license and downloads one into `MSVC_DIR`
-    (`tools/docker/msvc_setup.sh`, msvc-wine pinned to a commit). Without it the script stops.
+    (`tools/docker/msvc_setup.sh`: msvc-wine pinned to a commit, MSVC to 17.14 and the SDK to 10.0.26100, as the
+    release install has them). Without it the script stops.
   - Wine's home is `.docker/wine-home`, one per checkout.
 - The Windows tests run under Wine with Microsoft's runtime DLLs copied beside them. They leave out the cases that
   fail only under Wine:

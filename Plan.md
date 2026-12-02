@@ -55,10 +55,13 @@ hailstone/
 
 The client's own folder and the asset folder's rules are in [`docs/layout.md`](Folder-Layout). The RoF2 install is only read; a server's files are layered over it.
 
-The layers depend only downward: `app` → `game`/`ui`/`render`/`audio` → `assets`/`net`/`web` → `core`/`platform`.
+The layers depend only downward: `app` → `nav`/`plugin`/`mq` → `game`/`ui`/`render`/`audio` → `assets`/`net`/`web` → `core`/`platform`. A folder may include headers of its own row and of any row below.
 
 - `game` does not include Vulkan headers.
 - `nav` (the navigation meshes, [`docs/navigation.md`](Navigation)) sits above `game` and `assets` and below `app`. The MQ layer reaches it only through `nav/nav_control.h`.
+- `plugin` and `mq` (compiled plugins and MacroQuest-style scripts) share `nav`'s row: they read the game, the network and the UI, and `app` drives them.
+- `texpack` (built texture packs, for `tools/texpack` only) sits in `game`'s row; nothing in the client includes it.
+- `tools/check_layers.py` (CI, `tools/checks.sh`) fails on an include from a lower row to a higher one. The ones made before it existed are listed in `tools/data/layer_exceptions.txt`, and the list only shrinks: `net` including `game/` (GameConnection and several packet codecs), `net` including `plugin/` (hooks and policy), `assets` including `game/` tables, and `platform/window.cpp` including `game/mouse_look.h` ([docs/todo.md](To-Do#code-health) "Code health").
 - `render` and `ui` read game state through narrow interfaces, so the zone viewer and tests can run without a network connection.
 
 The main loop runs simulation and movement at a fixed step and renders with interpolation. The network session has its own service thread, which hands complete packets to the game thread under the session's lock (`net/session.h`). Asset loading runs on worker threads behind a loading screen.
@@ -155,7 +158,8 @@ Every command a player can type is listed in [docs/commands.md](Commands-and-Sho
 - The table is `src/game/slash_commands.inc` (384 entries) with its matching rules; the dispatch is `GameConnection::run_slash_command` (`net/game_connection_social.cpp`). A table command without a handler says "<name> is not supported by this client yet."
 - Social emotes (91) are generated into `src/game/socials.inc` by `tools/gen_socials.py`. GM-only commands (26) are never matched for players.
 - Commands for opcodes EQEmu does not have are sent and get no answer. `/spellscribe` sends only when the world's OP_LogServer allows it, which EQEmu does not.
-- Client extensions: `/destroy`, and for plugins `/destroycursor <id>` and `/stowcursor <id>` ([docs/plugins.md](Plugins-and-Scripts)).
+- Client extensions: `/destroy`, MQ2Exchange's `/exchange` and `/unequip`, and for plugins `/destroycursor <id>` and
+  `/stowcursor <id>` ([docs/plugins.md](Plugins-and-Scripts)).
 - Not implemented, by choice: the voice macros (`/vplay /vtell /vgroup /vraid`, their windows and keys) and the commercial-service features the server side has no part of (marketplace funding pages, polls, alerts, the event calendar, trading cards, social sharing, the petition and welcome web pages).
 - Real estate is built as the original has it ([docs/protocol/rof2-packets.md](Protocol-RoF2-Packets) "Real estate"). Stock EQEmu never sends it; a server with housing (Project Triune) does.
 

@@ -196,7 +196,7 @@ Checked: `UniversalChatProxy_Connect` @0x7f0040, `Params::Params(0)` @0x426e70, 
 
 #### UCS login and reconnects
 
-The transport connection does not authenticate UCS. Commands wait for a successful MailLogin reply; friend/ignore events stock EQEmu sends before it are held until it arrives. Pending commands and events are bounded (128 commands / 256 KiB, 256 events / 1 MiB).
+The transport connection does not authenticate UCS. Commands wait for a successful MailLogin reply; friend/ignore events stock EQEmu sends before it are held until it arrives. Pending commands and events are bounded (128 commands / 256 KiB, 256 events / 1 MiB). After the login, events waiting for the owner are bounded too (4096 / 4 MiB, Hailstone's): at the limit the chat owner stops taking packets from the session until the events are polled, so nothing is dropped and the session's own receive limit still ends a flood.
 
 DNS and the transport handshake share a 30 s deadline; the MailLogin reply has its own 30 s deadline (Hailstone's).
 
@@ -242,4 +242,4 @@ These end in **Disconnected** with `error()` set:
 - the 180 s reliable limit;
 - too much received data waiting to be read.
 
-OutOfSession is taken without a check: EQEmu sends it with a zero connect code (`ReliableStreamConnectionManager::SendDisconnect`). What the original checks is not known ([docs/unknowns.md](Known-Gaps)). The cost: an off-path sender who spoofs the server's address and guesses the port can end the session with a two-byte `00 1d`.
+OutOfSession is taken only in EQEmu's six-byte form (`00 1d` and a big-endian connect code) with a code of zero or ours; any other length or code is dropped. EQEmu sends a zero code (`ReliableStreamConnectionManager::SendDisconnect`), so ours cannot be required. What the original checks is not known ([docs/unknowns.md](Known-Gaps)). The cost: an off-path sender who spoofs the server's address and guesses the port can still end the session with the zero-code form.

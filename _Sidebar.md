@@ -19,6 +19,7 @@
 
 - [Plugins and Scripts](Plugins-and-Scripts)
 - [Scripting Reference](Scripting-Reference)
+- [Startup Command Files](Startup-Command-Files)
 - [Developer UI](Developer-UI)
 - [UI API](UI-API)
 - [UI API Reference](UI-API-Reference)

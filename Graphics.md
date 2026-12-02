@@ -94,6 +94,28 @@ incomplete enumeration, numeric uncertainty or exhausted work never produce a pl
 None proves visible pixels, lack of occlusion or physical display. `world_geometry_probe` checks recording,
 submission/presentation and PNG readback (winding, blending, depth occlusion, lines) without game assets.
 
+#### Transient plugin geometry: depth-projected markings
+
+When `HAILSTONE_WORLD_DECALS` is available, a plugin can submit a circle, donut, cone, box or cross with a horizontal
+footprint and a world Z range. The renderer snapshots opaque world depth, reconstructs the nearest surface at each
+pixel and shades it inside the footprint. Steep surfaces, empty depth, and surfaces outside that height range receive
+no marking. The caller chooses the height range for the intended floor from the current zone or anchor. With stacked
+floors, the range has to exclude the other layer. A covered surface cannot receive pixels through an overhang.
+
+Opaque actors draw over the markings. The regular translucent pass then draws water and other effects over the scene.
+The marking writes no depth and uses the reactive mask where temporal rendering provides one. The client skips the
+depth snapshot on frames without admitted markings. The limit is 128 marking descriptors per frame.
+
+The submitted descriptor uses the same frame identity and receipt ordering as triangle batches, with a zero vertex
+count. Receipts report command recording and frame submission/presentation. Ground coverage, occlusion, and visibility
+to the player require separate checks. A plugin can choose another warning path when it lacks a usable world scene or
+when the receiver surface cannot be trusted.
+
+Run `world_geometry_probe <shader-directory> <capture.png> 1 fsr1 --decals` for Vulkan readback on asset-free
+flat and sloped ground. The probe also checks an empty floor hole, a steep wall, a second floor outside the Z range,
+a foreground actor and inside/outside samples for each footprint. Repeat with `4 fsr1`, `1 taa`, `1 fsr3` or
+`1 taa-fg` for alternate render paths. Live encounter placement and timing are separate from this fixture.
+
 ## The frame
 
 `render::VkContext` (`src/render/vk_context.h`):
@@ -101,7 +123,7 @@ submission/presentation and PNG readback (winding, blending, depth occlusion, li
 1. `begin_frame_commands` starts the frame; the shadow cascades are drawn (`begin_shadow_cascade` ..
    `end_shadow_cascade`, depth only); `begin_scene` begins the scene target. Colour is RGBA16F, multisampled when
    `display.msaa` > 1. Depth has the same sample count: D32_SFLOAT, else D32_SFLOAT_S8_UINT or D24_UNORM_S8_UINT
-   (`separateDepthStencilLayouts` is required). `begin_frame` is the two together, for callers without shadows.
+   (`separateDepthStencilLayouts` is required; "Forcing the GPU fallbacks" below). `begin_frame` is the two together, for callers without shadows.
 2. `begin_overlay` resolves the scene (colour, and depth's sample 0), then draws:
    - the ambient occlusion (`shaders/ao.frag`, R8) when the frame gave `set_ao_view`;
    - the bloom (`draw_bloom`): six half-size RGBA16F levels, 13-tap `shaders/bloom_down.frag` down (Karis-weighted on
@@ -111,6 +133,35 @@ submission/presentation and PNG readback (winding, blending, depth occlusion, li
 
    Rendering stays open on the swapchain image for the UI (`ui::ImGuiLayer::render`).
 3. `end_frame` presents (and calls `begin_overlay` if nothing did).
+
+#### The frame: forcing the GPU fallbacks
+
+Some paths run only on a GPU that lacks something: a depth format with stencil, host memory that is not coherent, no
+BC textures. `HAILSTONE_GPU_FALLBACKS` (a developer setting, unset for players; `render/gpu_fallbacks.h`) makes
+`VkContext` take them on any GPU. It changes only what the context reports or chooses, so the renderers run the code
+a weaker GPU would run. Its words, separated by commas or spaces:
+
+| Word | What is forced | What it cannot show |
+| --- | --- | --- |
+| `depth-stencil` | The depth format a GPU without a sampleable D32_SFLOAT attachment takes: D32_SFLOAT_S8_UINT, else D24_UNORM_S8_UINT. | |
+| `depth-d24` | D24_UNORM_S8_UINT alone. | AMD's desktop GPUs have none: the log says it cannot be forced, and the normal choice (or `depth-stencil`'s, when also given) stands. |
+| `non-coherent` | VMA is shown every memory type without HOST_COHERENT, so it aligns host-visible allocations to `nonCoherentAtomSize` and every `vmaFlushAllocation` and `vmaInvalidateAllocation` calls the driver. | The memory stays coherent: a missing flush draws no wrong pixel, and the validation layers check the flush calls, not whether one is missing. |
+| `shadow-d16` | Shadow maps in D16_UNORM, as on a GPU without linearly filtered D32_SFLOAT. | |
+| `no-bc` | `DeviceCaps::bc_textures` off: BC textures are decoded to RGBA8 on the CPU. | |
+| `no-mip-blit` | `DeviceCaps::srgb_mip_blit` off: colour mip chains are built on the CPU. | |
+| `no-update-after-bind` | `DeviceCaps::update_after_bind` off: the texture arrays' plain sets and their lower limits. | |
+| `no-independent-blend` | `DeviceCaps::independent_blend` off: no scene motion or reactive mask beside the colour. | |
+| `all` | Every word above but `depth-d24`. | |
+
+The log names what is forced (`GPU fallbacks forced: ...`) and the depth format taken. Draw them under the validation
+layers with the zone viewer, for example:
+
+```sh
+HAILSTONE_GPU_FALLBACKS=depth-stencil SDL_VIDEO_DRIVER=offscreen \
+  build/hailstone/hailstone --zone qeytoqrg --frames 300 --validation --game-dir "$EQ_GAME_DIR"
+```
+
+The nightly run does this for each word ([docs/ci.md](CI-and-Local-Builds#nightly-gpu-fallbacks) "Nightly GPU fallbacks").
 
 #### The frame: viewport rectangle
 
@@ -150,6 +201,8 @@ it).
 
 - **Posing and skinning** (`render::ActorRenderer::prepare`): bone slices are given out on the main thread in order;
   instances are posed and skinned on the workers, each into its slice.
+- **Actor transforms**: the frame-scoped geometry query uses the final draw pose for prepared actors. Hidden or
+  clipped actors with a model keep their separate transform for the same render attempt.
 - **Drawn bones** (effects, name plate, spells on a character): its skeleton is posed at most once a frame and kept
   until the spawn is drawn again; poses of spawns no longer drawn are dropped once a second.
 - **Particle quads** (`render::ParticleRenderer::draw`): modern gathers particles in view on the workers and sorts on
@@ -440,6 +493,9 @@ The readback is 4 bytes a pixel, so a screenshot is also refused unless the swap
 format, maybe FP16 or 10-bit HDR; one reporting no format fails the swapchain's creation.
 
 The swapchain is remade when the window's framebuffer size changes from the size it was made for.
+Before the old one is let go, the surface is asked for its size: while it has a zero side (Windows reports 0x0 for a
+minimised window, sometimes before SDL's window state says so) the frame is skipped, nothing is destroyed, and the
+swapchain is made on a later frame once the surface has a size (`render::surface_extent_empty`).
 
 #### Uploads: no waiting for the GPU
 
@@ -462,7 +518,8 @@ A recreated swapchain is made with `oldSwapchain`; the old one and its present s
 as `vkDeviceWaitIdle` does not cover a present's wait.
 
 The ImGui textures (`src/ui/imgui_vk_textures.h`: UI art, icon sheets, browser tabs) come from the client's own
-descriptor pools, a new one made when they fill. `ui::UiTextures` keeps at most 1024 files (`kMaxFiles`), retiring the
+descriptor pools, a new one made when they fill (a full one is not asked again) and one left empty destroyed unless
+it is the newest (`ui::DescriptorPoolBook`). `ui::UiTextures` keeps at most 1024 files (`kMaxFiles`), retiring the
 least recently asked for.
 
 #### Modern lighting: the translucent split
@@ -709,7 +766,9 @@ original client. A server owner raises that rule to show the impact further away
 The server can play an effect by its spellsnew.eff number on a spawn (OP_SpellEffect, OP_AddNimbusEffect;
 `game/spell_effect_timers.h`). A nimbus (an item's or buff's aura of orbs or flames) is one.
 
-- Its emitters ask for a forced 5,000 s: it stays until OP_RemoveNimbusEffect or the zone changes.
+- Its emitters ask for a forced 5,000 s: it stays until OP_RemoveNimbusEffect, the zone changes or its spawn leaves.
+- A spawn that leaves (despawns, or its id comes back as another spawn in the same frame) takes its spell, effect and
+  nimbus emitters and its timed entries with it, so none stays frozen or moves to the new spawn ([docs/unknowns.md](Known-Gaps)).
 - An effect arriving before its spawn's model has loaded sits at the spawn's place until the model is drawn.
 - EQEmu sends a nimbus only to those in the zone when it is cast: a player zoning in later does not see it, on the
   original client either.
@@ -1260,7 +1319,17 @@ planet, ray-marched (`render/cloud_renderer.h`, `shaders/clouds.comp`), replacin
    within a second. Snow turns the wind on at those times instead.
 
 Each strike plays thunder1 or thunder2 (sounds 0x8f, 0x90) at random with the flash, a second strike the other one.
-The fades count frames, as in the classic client; their fog band is not applied.
+The fades count game updates and continue when the window skips drawing. The fog band is not applied.
+A zero-intensity packet clears the current weather, so a generic EQEmu clear also fades out snow.
+
+This is a deliberate change to RoF2 (a fixed bug), in `game::Weather::update`. Weather_StartEffect @0x5a9cf0 fades
+out with the packet's kind, not the current one. EQEmu's all-zero clear (`Zone::weatherSend` when the weather ends,
+`#weather 0`) during snow therefore turns the weather into fading rain. At the end of that fade `ApplyWeatherState`
+stops only the rain emitter, and the wind loop keeps playing until the zone is left. In RoF2 a repeated clear also
+turns the fade count around again, and the same kind arriving while it fades out changes nothing: the fade ends with
+the sound off while the drops come back. In Hailstone a repeated clear leaves the fade alone, and the same kind
+arriving reverses the fade from its progress (the start message shows again when it is complete). There is no switch:
+it changes only sound and presentation, not a game rule.
 
 #### Weather: precipitation
 
@@ -1329,7 +1398,8 @@ The modern lighting's `WeatherLook`:
   `render::set_weather`.
 - **Per zone:** entering another zone restarts the look dry with a clear sky; a storm does not follow the player.
 - **Lightning:** a strike (`render::lightning_flash`) flickers three times over a faint half-second afterglow, lighting
-  the sky, clouds, ambient and haze.
+  the sky, clouds, ambient and haze. Screen Effects ([docs/dev-ui.md](Developer-UI#accessibility) "Accessibility") scales the flash; 0 % leaves the
+  thunder and no light.
 - **Viewer:** `--weather rain|snow N` shows it already settled, the particles falling for the last 30 s.
 
 #### Weather: puddles
@@ -2187,6 +2257,11 @@ Hailstone Texture Studio (projecthailstone/hailstone-texstudio, a tool add-on: [
 in one windowed program, on any GPU through ncnn's Vulkan compute, with no Python. `src/texpack` is shared by both
 (the scan, the upscale rules behind `texpack::Model`, the three-stage build and the pack's files).
 
+The three-stage build (`texpack::PackJob`: a reader, the GPU worker, a pool of encoders) bounds the textures between
+its reader and its encoders by their estimated bytes as well as their count: their sources and pack images may hold
+`JobOptions::memory_budget` at once (4 GiB by default; one texture always goes, however large). By count alone, 30
+of the largest textures held 10 to 30 GiB.
+
 1. `texpack export ASSETDIR WORK` writes each distinct texture once, keyed by `texture_content_hash` of its file
    (about 61,000 in the RoF2 install, in about a minute).
    - A member named `.bmp`, `.dds` or `.tga` is read whole; any other only when its first four bytes are a DDS or BMP
@@ -2227,6 +2302,11 @@ in one windowed program, on any GPU through ncnn's Vulkan compute, with no Pytho
    Each file is stored in the rows the WLD meshes read: a BMP source's are flipped, and its normal map's green
    inverted with them, so every pack normal map has green toward +v (PBRify's normals are DirectX's way).
 
+   Every pack file, the studio's scan cache and the PNGs of `texpack export` are checked after their last write and
+   flush, the first two through a temporary file renamed into place (`core/atomic_file.h`). A failed write counts
+   as a failure and leaves no short file a resumed build would take as made; a folder named like a pack file is not
+   one.
+
 Set up once (Linux, AMD):
 
     uv venv -p 3.12 venv && uv pip install -p venv/bin/python --index-url https://download.pytorch.org/whl/rocm7.2 torch torchvision
@@ -2256,7 +2336,9 @@ studio ships:
 - `materials.txt` names each material: Poly Haven asset, metres one repeat shows, magnification, detail strength,
   how much of the original's painted shading it keeps, and its colour in the art.
 - A file per zone (`qeytoqrg.txt`) gives each of the zone's textures one material or two
-  (`hhdrockgrass1 = grass greyrock`; `sharp` for small shapes such as a path's flagstones).
+  (`hhdrockgrass1 = grass greyrock`; `sharp` for small shapes such as a path's flagstones). Its name is the zone's
+  short name (letters, digits and `_`): any other `.txt` file beside `materials.txt` (`...txt`, zone `..`, would
+  put its trees in the pack folder itself) stops the rules from loading, and `write_tree` refuses such a zone too.
 - A zone file may set a material's colour in that zone's art (`colour grass = 0.30 0.27 0.12`), for its own tiles
   only, so one material (its photos loaded once) serves zones whose art differs.
 
@@ -2329,7 +2411,7 @@ trunk of a few solid prisms under crossed cut-out cards. Each new tree is fitted
 
 - **Trunk:** the prisms' rings make the skeleton; a limb that is a prism of its own hangs from the ring nearest its
   root. The bark is a tube at 0.8 x the prism corners' distance, so a player stopped by the collision stands at the
-  bark.
+  bark. A model with a trunk or leaf point that is not a number or lies more than 20,000 units out is not regrown.
 - **Leaves:** points spread over the cards, kept where the texture is opaque, give the crown's shape. Colours are
   picked from the texture's opaque texels, then scaled to its mean, so an autumn tree keeps its yellows.
 - **Styles:**
@@ -2461,7 +2543,7 @@ display options):
 
 | Option | Key | Default | What it does |
 |---|---|---|---|
-| `plate_font_face` | `display.plate_font_face` | empty | A system font family (as /fontface lists them); empty or not found: the UI's font. |
+| `plate_font_face` | `display.plate_font_face` | empty | A font family as /fontface lists them (the system's and Hailstone's own `fonts/`); empty or not found: the UI's font. |
 | `plate_font_size` | `display.plate_font_size` | 15 | Points at 100 % UI scale, 8 to 48. |
 | `plate_font_bold` | `display.plate_font_bold` | 0 | The face's bold file; a face with none is struck twice, a pixel apart. |
 | `plate_edge` | `display.plate_edge` | 0 | 0 drop shadow one pixel down and right, 1 dark outline all round, 2 none. |
@@ -2626,7 +2708,7 @@ labels.
 | `display.resolution` | WxH | the desktop's | fullscreen mode (the display's closest); in a window, the Options window's Resolution sets the window's size |
 | `display.vsync` | off, on, adaptive | on | present mode: immediate (else mailbox), FIFO, FIFO relaxed; FIFO when the surface lacks one |
 | `display.max_fps` | -1, 0, 10 .. 1000 | 0 | frame cap; 0 none, -1 Auto (note 3) |
-| `display.background_fps` | -1, 0, 1 .. 1000 | 0 | frame cap while another window has the focus (note 4) |
+| `display.background_fps` | -1, 0, 1 .. 1000 | 30 | frame cap while another window has the focus (note 4) |
 | `display.flora_distance` | units, 400 .. 1200 | 400 | how far flora is drawn (Radial flora) |
 | `display.grass_density` | percent, 25 .. 300 | 100 | how thick Hailstone's lawn grows (`render::lawn_lod_blades`) |
 | `display.zone_flora` | on, off | on | Hailstone's flora for zones with a rules file (Zone flora); zone load |
@@ -2660,12 +2742,14 @@ labels.
    - The wait is `platform::precise_sleep_until`: the system's sleep (on Windows a high-resolution waitable timer) to
      1 ms before the deadline (0.5 ms on POSIX; 16 ms on Windows without such timers, before 10 1803), then a spin
      that yields between looks at the clock.
-4. `display.background_fps`: 0 as `display.max_fps`; -1 nothing drawn (the Options window's "0"). Below 10 the loop
-   runs on at 10 a second (the game clock catches up at most 250 ms a frame) and draws only that many frames, or none
-   (`app/frame_pace.h`); a frame not drawn is run as a minimised window's is. A minimised window runs at 10 a second
-   whatever this and `display.max_fps` say.
+4. `display.background_fps`: 0 as `display.max_fps`; -1 nothing drawn (the Options window's "0"). Below 30 the loop
+   runs on at 30 a second (the game clock catches up at most 250 ms a frame) and draws only that many frames, or none
+   (`app/frame_pace.h`); a frame not drawn is run as a minimised window's is. A minimised window runs at 30 a second
+   whatever this and `display.max_fps` say. The loop's rate is how often plugins' `OnPulse` and the scripts run, so a
+   box set's background windows run theirs at least 30 times a second.
 5. `display.texture_folder`: indexed at start, its files read as each zone loads. Set by the Options window's
-   Textures section, the login screen's More options (both packs; from the next start) and Hailstone Texture Studio.
+   Textures section, the login screen's Settings (Modern) or More options (Gamepad; both from the next start) and
+   Hailstone Texture Studio.
 
 ## Roadmap
 

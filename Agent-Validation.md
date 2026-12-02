@@ -4,7 +4,8 @@
 
 Run the smallest relevant check while developing. Before you call a change
 done, run the whole `hailstone_tests` and report what it covered, as
-[AGENTS.md, Build and test](https://github.com/projecthailstone/hailstone-client/blob/main/AGENTS.md#build-and-test) requires. Record which executable,
+[AGENTS.md, Build and test](https://github.com/projecthailstone/hailstone-client/blob/main/AGENTS.md#build-and-test) requires. Before a merge,
+run `tools/premerge.sh` ([CI, Before a merge](CI-and-Local-Builds#before-a-merge)). Record which executable,
 fixtures and environment produced each result.
 
 ## Configure a development build
@@ -88,7 +89,7 @@ The table adds what each one covers.
 | Input | What it covers | How to report its absence |
 |---|---|---|
 | No external fixtures | Synthetic tests and the in-process [mock EQEmu server](https://github.com/projecthailstone/hailstone-client/blob/main/tests/mock_server/README.md). Mock network cases use loopback and ephemeral ports. | Record any loopback failures or selected cases omitted by a filter. |
-| `EQ_GAME_DIR` | Cases that open a local RoF2 asset folder through [game_files.h](https://github.com/projecthailstone/hailstone-client/blob/main/tests/game_files.h). | Some cases skip and others return early. Report asset coverage as absent if the relevant files were unavailable. |
+| `EQ_GAME_DIR` | Cases that open a local RoF2 asset folder through [game_files.h](https://github.com/projecthailstone/hailstone-client/blob/main/tests/game_files.h). A file the folder lacks skips its case with a `MESSAGE`. Checks of exact values from the NMS server's client folder run only on that folder (`reference_folder()`, [ci.md](CI-and-Local-Builds#the-tests)). | Some cases skip and others return early. Report asset coverage as absent if the relevant files were unavailable, and say whether the folder was the reference one. |
 | `EQ_LIVE_DIR` | A current game install for selected compatibility cases in [character_test.cpp](https://github.com/projecthailstone/hailstone-client/blob/main/tests/character_test.cpp) and [spells_test.cpp](https://github.com/projecthailstone/hailstone-client/blob/main/tests/spells_test.cpp). Some cases use both installs. | Report the current-install cases separately. A fixture run checks local asset files. |
 | `HAILSTONE_VECTORS_DIR` | The relevant recorded `*.jsonl` comparisons through [vector_files.h](https://github.com/projecthailstone/hailstone-client/blob/main/tests/vector_files.h). | Check the expected files and record counts. A case can return successfully with no vectors if its file is missing. |
 | Optional server plugin checkout | Some integration cases are compiled into `hailstone_tests` only when the corresponding source checkout is present. | Record which optional plugins were built. The [container setup](CI-and-Local-Builds#images-and-containers) can omit checkouts linked from outside its mount. |
@@ -176,3 +177,8 @@ A handoff can say “eight fixture-free CTest shards passed on Linux with CEF
 disabled, and the packet layout case passed under MSVC. The recorded vector
 and live-server checks need a run with the appropriate fixtures and server.”
 Use the actual results for your change.
+
+### Lua UI performance evidence
+
+A new Lua window or a changed per-frame Lua UI path needs the measurements and review evidence in
+[Lua UI performance](Developer-UI#lua-ui-performance).

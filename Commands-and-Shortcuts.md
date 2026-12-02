@@ -62,7 +62,7 @@ follow the RoF2 client; the ones Hailstone adds are marked as Hailstone's. For t
 | `/usercolor` | Chat colours: no argument shows the help page. |
 | `/chatfontsize <0..10>` | The active chat window's font size. |
 | `/clearchat`, `/clearallchat` | Empty the active chat window, or all of them. |
-| `/log [on\|off] [name]` | Log chat to a file in the character's folder. |
+| `/log [on\|off] [name]` | Log chat to a file in the character's folder: `eqlog_<character>_<server>.txt`, or `<name>_<character>_<server>.txt`, as the original names it ([docs/layout.md](Folder-Layout)). |
 | `/secondslog [on\|off]` | Kept as a setting; nothing reads it, as in the original. |
 
 ## Information
@@ -97,6 +97,7 @@ follow the RoF2 client; the ones Hailstone adds are marked as Hailstone's. For t
 | `/attack [on\|off]` | Auto attack. |
 | `/autofire` | Auto fire (ranged). |
 | `/cast <1..12>` | Cast the spell in a gem. |
+| `/cast "<spell name>"`, `/cast "=<spell name>"` | Cast the first memorized spell whose name starts with the text, in any case; with `=`, the one with that whole name. As MacroQuest's `/cast`: the name is the first word, so quote a name with spaces. "You do not seem to have that spell memorized." when no gem matches. MacroQuest's `/cast item <name>` and `/cast list` are not supported: `/useitem` uses an item. |
 | `/stopcast` | Stop casting. |
 | `/melody <gems>`, `/stopsong` | Twist songs; stop singing. |
 | `/discipline <name>`, `/stopdisc` | Use a discipline; end the active one. |
@@ -141,6 +142,7 @@ discipline's name may leave out its rank.
 | `/lootnodrop [always \| usable \| never]` | Ask before looting No Drop items. |
 | `/autoinventory` | Put the item on your cursor into your inventory. |
 | `/useitem <slot> [bag index]` | Use an item by slot number. |
+| `/useitem <item name>`, `/useitem "<item name>"`, `/useitem <item id>` | Use the first carried item (worn, then the general slots and their bags) whose name holds the text, in any case; in quotes, with that whole name. As MacroQuest's `/useitem`; when no item matches, a quoted name says nothing (as MacroQuest) and an unquoted one shows RoF2's usage text (as any word but a number did before). The slot number may be in single or double quotes (`/useitem '12'`), as RoF2 reads it. A single number past the slots (0..32) is an item id when you carry that item (Hailstone's; otherwise it stays an invalid slot, as in RoF2). An augment's name or id uses the item it is in, worn or in a bag, as MacroQuest does: the server casts the augment's click. |
 | `/split <pp> <gp> <sp> <cp>`, `/autosplit` | Split coin with the group; split it always. |
 | `/bandolier <add \| delete \| activate> <name or number>` | Weapon sets. |
 | `/potionbelt` | The potion belt. |
@@ -158,7 +160,7 @@ discipline's name may leave out its rank.
 | Command | What it does |
 |---|---|
 | `/book [close]` | The spell book. |
-| `/memspellset <name>` | Memorize a saved spell set. |
+| `/memspellset <name>` | Memorize a saved spell set. Spell it out: `/memspell` is now MacroQuest's command (below), where RoF2 took it for this one. |
 | `/spellscribe` | Scribe the spell scrolls you carry. |
 | `/alternateadv on <percent> \| off \| list \| buy <id> \| activate <id>` | AA experience split, and listing, buying or using abilities. |
 | `/resetaas` | Ask the server to reset your AAs (the server decides). |
@@ -191,11 +193,13 @@ discipline's name may leave out its rank.
 | `/map` | The map. |
 | `/note [text]` | The notes window, or add a dated line to your notes. |
 | `/filter` | Chat filters. |
+| `/filter name [on\|off\|add <text>\|remove <text>\|remove all]` | MacroQuest's text filters: a game chat line that starts with a text (case ignored), or contains one that starts with `*` (the rest, case kept: `*beams a smile at`), is hidden from the chat windows. A `*` alone is refused, since it would hide every line (MacroQuest takes it). With nothing after `name`, the list. Plugins, scripts and the chat log still get the line, and lines plugins and scripts write are never hidden. The texts are shared by every character (`chatfilter.*` in hailstone.ini) and are also on the Options window's Chat page. MacroQuest's other `/filter` words (`skills`, `target`, `money` ...) are not here. |
 | `/hotbutton <name> [colour] <text>` | Make a hot button from a line and put it on the cursor. |
 | `/loadskin <name> [keep]` | Load a UI skin. |
 | `/copylayout` | Open Copy Layout to copy another character's layout and optionally their keyboard bindings. For a direct copy with arguments, use a bare file name beside the current layout file. |
-| `/import` | List character INIs in the configured game data folder and preview eligible socials and hotbar buttons for the active character. Apply and restore require confirmation in the dialog. |
-| `/fontface <name>` | The UI font. |
+| `/layoutprofiles` | Open Layout Profiles to save a named setup, preview its saved window size and contents, apply it to the active character, or undo the last apply. |
+| `/import` | Import a character's INI settings and legacy client preferences from the configured game data folder. Choose **Import all** or **Preview import** to exclude individual settings. Replacements require explicit confirmation. |
+| `/fontface <name>` | The UI font: a family of the system's font folders or of Hailstone's own `fonts/` (Roboto). |
 | `/viewport reset`, `/viewport <x> <y> <w> <h> [scale]` | The 3D view's area on screen. |
 | `/fullscreen [on \| off \| toggle]` | Full screen or windowed. |
 | `/shownames [1..6 \| off]` | Name plates above heads. |
@@ -203,7 +207,7 @@ discipline's name may leave out its rank.
 | `/particledensity <0..3 \| off \| low \| med \| high>`, `/showspelleffects [on\|off]` | Spell effects. |
 | `/bodytint` | The body tint window. |
 | `/facepick` | Change your face (player customization). |
-| `/clickthrough` | Click through windows. |
+| `/clickthrough` | Click through windows. Spell it out: `/click` is now MacroQuest's command (below), where RoF2 took it for this one. |
 | `/mousespeed <n>` | The pointer speed, 0..10 (a number past either end is held to it: the original kept it as typed). |
 | `/combatmusic [on\|off]`, `/mixahead <1..100>`, `/reversesound <normal\|reverse>` | Sound settings. |
 | `/feedback`, `/bugreport`, `/report <name>`, `/petition <text>`, `/guidehelp <text>`, `/survey` | Feedback, bug report, reporting a player, petitions. |
@@ -240,12 +244,16 @@ These are not in the original client.
 | `/destroy` | Destroy the item on your cursor (the inventory's Destroy button). |
 | `/destroycursor <id>` | Destroy the item on your cursor without asking, only if its item id is `<id>`; never coin or a bag. For plugins ([docs/plugins.md](Plugins-and-Scripts)). |
 | `/stowcursor <id>` | Put the item on your cursor into your packs (never a worn slot), only if its item id is `<id>`. For plugins ([docs/plugins.md](Plugins-and-Scripts)). |
+| `/exchange "<item name\|id>" <slot>` | Put an item from your packs in a worn slot; what the slot held goes where the item was, or into your packs if it does not fit there (MQ2Exchange's command, which E3 uses). The name is exact, any case; the slots are MacroQuest's names (`/exchange help list`). |
+| `/unequip <slot>` | Take the item off a worn slot into the first free general slot or bag slot. |
+| `/exchange help`, `/exchange help list` (or `/exchange list`) | The commands, and the slot names and numbers. |
 | `/web [address]` | The in-game browser ([docs/browser.md](Browser)); with an address, it opens on a new tab. |
 | `/camera [iso \| first \| behind \| toggle]` | Switch to the isometric camera or back ([docs/isometric.md](Isometric-Camera)); `/camera` alone shows the settings, `/camera pitch\|fov\|distance\|reveal <value>` and `/camera wasd camera\|classic` change them. |
 | `/luasocial [1..120 \| new]` | The Lua social editor. |
 | `/lighting [modern \| smooth \| classic]` | Switch the lighting ([docs/graphics.md](Graphics)); without a mode, between modern and classic. |
 | `/screenshot` | Take a screenshot. |
 | `/perf` | The performance window. |
+| `/servermanagement` | Open the policy editor in the built-in Modern interface when the server enables it and your account meets the GM status threshold. |
 | `/debug_animinfo` | For finding animation faults: your target's (or your own) model and where its clips come from, what its upper and lower body play (time, cross-fade, `(lent)` for a clip borrowed from another model, `?` for one the model does not hold), and the bones the pose leaves at their rest frame (points left out). |
 | `/chattabs [help]` | List Hailstone's chat tab commands. |
 | `/chattabs status` | List chat windows by ID and bracket the selected tab in each window. |
@@ -265,13 +273,33 @@ one, the server's add-on rules decide whether it may.
 | `/lua run <script> [args...]`, `/lua stop [script]`, `/lua pause [script]`, `/lua list` | Lua scripts. |
 | `/plugin list`, `/plugin <name> [load\|unload]` | Compiled plugins. |
 | `/nav ...` | Walk along the navigation mesh: `/nav target`, `/nav id <#>`, `/nav loc <y> <x> <z>`, `/nav door <name> [click]`, `/nav stop`, `/nav status`, `/nav option ...`, `/nav help`. |
-| `/moveto loc <y> <x> [z] \| id [#] \| mdist <n> \| off` | Walk in a straight line, without the mesh. |
-| `/stick [<distance>] [behind] [id <#>]`, `/stick off` | Stay with the target or a spawn. |
+| `/afollow [on] [<distance>] [door\|nodoor] [spawn <id>]`, `/afollow off \| pause \| unpause \| help`, `/afollow debug [on\|off]` | Follow the target (or a spawn) along the way it walks, holding within the distance (10 at first); your movement keys stop it. `debug` writes a trace of the follow (and of your own place) to the log ([docs/navigation.md](Navigation)). |
+| `/moveto loc <y> <x> [z] \| id [#] \| dist <n> \| off` | Walk in a straight line, without the mesh; it stops within 10 unless `dist` (or `mdist`, also inline after `loc` or `id`) set another distance. |
+| `/stick [<distance>] [behind] [id <#>]`, `/stick off`, `/stick pause`, `/stick unpause` | Stay with the target or a spawn. MQ2MoveUtils' `hold`, `snaproll`, `uw`, `delaystrafe`, `moveback` and `imsafe` are taken too ([docs/navigation.md](Navigation)). |
 | `/target ...`, `/face ...` | Target or face by MacroQuest's spawn search (`/target` is above). |
+| `/mapfilter [help \| option [show\|hide\|on\|off] \| color R G B \| radius]` | MacroQuest's map filters: spawn types, colours, target lines, paths and circles, markers, vectors and custom spawn searches. `vanilla` shows only the map background, without labels, marks, routes or overlays; navigation keeps working. Settings are shared by every character; a custom search lasts until cleared or the client exits. `on`/`off` are aliases for `show`/`hide`. `targetpath` is Hailstone's own: it keeps a silent server path on the target (MQ2Map's only lets a right-click on a map label through), asked once the target has stayed selected for half a second and at most once a second. NPC marks follow the server's map policy ([docs/plugins.md](Plugins-and-Scripts#map-policy) "Map policy"), and a server whose `[commands]` rules deny `/mapfilter` switches the saved options off while you play there. |
+| `/look <angle>` | Look up or down (MacroQuest's): 128 straight up, -128 straight down, 0 or nothing level. The look keys and Look Spring take it from there. |
 | `/keypress <command> [hold\|release]` | Press a key command by name. |
-| `/echo <text>` | Print a line to chat. |
+| `/echo <text>` | Print a line to chat. As in MacroQuest, `\a` then a colour letter colours what follows (`\ayYellow \agGreen\ax`), `\n` breaks the line and `\\` is a backslash. A colour that comes from a `${...}` in a typed line (a server's text) does not colour. |
+| `/beep [sound]` | Play a sound (MacroQuest's; scripts use it as an alert). With nothing given, the Beep sound chosen in Individual Sounds: the tone (1280 Hz for a quarter second, as MacroQuest), a short list of game sounds that suit an alert, or any sound of your game folder (the drop-down has a search). With a sound name or any game sound file (`/beep LevelUp.WAV`) it plays that instead; MacroQuest plays any file path, Hailstone only the game folder's own sounds, and a name it lacks plays the tone. All at the Beep volume. |
+| `/foreground` | Bring the game's window to the front with the keyboard focus, as MacroQuest does (scripts use it to call a box set's window up). A minimized window is restored first, as it was: a maximized window stays maximized. On Wayland the desktop decides: while another program has the focus it may only mark the window as wanting attention. |
 | `/docommand <line>`, `/noparse <line>` | Run a line; run it without expanding `${...}`. |
+| `/loadcfg <name>` | Run a `.cfg` file's command lines now, as MacroQuest does ([docs/autoexec.md](Startup-Command-Files)): a name from the character's, the server's or the global `cfg/` folder, or (typed by you only) a path to a `.cfg` file inside one of those folders. |
+| `/invoke ${...}` | Read the line's `${...}` and do nothing else: what acts is the read, for MacroQuest's window methods (`${Window[InventoryWindow].DoOpen}`, `${Window[BigBankWnd].Child[BIGB_AutoButton].LeftMouseUp}`). Where the server's command rules block `/notify`, a method that clicks is refused from any line, and where they block `/invoke`, `DoOpen` and `DoClose` are. |
 | `/squelch <line>` | Run a line without the chat lines it prints. |
+| `/timed <deciseconds> <line>` | Run a line that many tenths of a second later (MacroQuest's). Its `${...}` are read when it runs; a script's line keeps the script's permissions. At most 1000 wait at once. |
+| `/doortarget [id <n> \| <name>]`, `/doortarget clear` | Pick a door for `${DoorTarget}` (MacroQuest's): the one with that id, or the nearest whose name holds the text (the nearest door with no text); `clear` drops it. |
+| `/makemevisible` | End your invisibility (MacroQuest's; the client's own MakeMeVisible). |
+| `/removelev` | Click off every buff that levitates you, saying each (MacroQuest's). |
+| `/removeaura <name>` | Remove each of your auras whose name holds the text, any case (MacroQuest's). |
+| `/removebuff [-pet\|-both] <name>` | Click off the first of your buffs or songs whose name holds the text, any case; `=name` for the whole name only. The name is the rest of the line, or the text between quotes. `-pet` clicks off your pet's instead, `-both` your pet's and then yours. Detrimental buffs stay (MacroQuest's). |
+| `/removepetbuff <name>` | Click off your pet's first buff whose name holds the text, as `/removebuff -pet` (MacroQuest's). |
+| `/popup <text>`, `/popcustom [colour] [seconds] <text>`, `/popupecho [colour] [seconds] <text>` | Show a line in the centre of the screen (the game's own large text), as MacroQuest does. `/popup` shows the whole line in light blue for 3 seconds. The other two read a leading number as the colour (the game's chat colour numbers) and a second number as the seconds, at most 60 (a longer hold is cut to 60 seconds: a deliberate difference, as MacroQuest takes any); `/popupecho` also writes `Popup:: <text>` to chat. MacroQuest's colour codes are left out of the screen text (a deliberate difference: MacroQuest shows them as written) and kept in the chat line, where the typed `\a` codes of `/echo` work too (a Hailstone addition). |
+| `/memspell <gem> "<spell>"` | Memorize a spell from your book into gem 1..12, by its exact name (any case) or its id (MacroQuest's; as the spell sets do it). Nothing for a spell not in the book or above your level. |
+| `/click left target`, `/click right target` | Click your target as the mouse would (MacroQuest's): a left click with an item on the cursor gives it; a right click loots, talks and the rest. MacroQuest's other places (`center`, a screen point ...) are not supported. |
+| `/itemnotify <slot> <notification>`, `/itemnotify in <bag> <n> <notification>`, `/itemnotify "<item>" <notification>` | Click an item slot (MacroQuest's): `leftmouseup` picks up, puts down or loots as a left click does; `rightmouseup` uses, reads or opens and closes a bag; `rightmouseheld` shows the item. Slots: 0..33, the worn slots' names, `pack1`..`pack10`, `cursor`, `loot1`.., `bank1`..`bank24`, `sharedbank1`..`2`, `trade1`.., `enviro1`..; in a bag (`pack`, `bank` or `sharedbank`), slot n counted from 1; an item by its exact name or `#id`. A bag's slot works whether or not its window is open. |
+| `/notify <window> <child> leftmouseup\|rightmouseup\|listselect <n>\|tabselect <n>\|newvalue <n>` | Click a window's child, select row or tab n (from 1), or set a slider, as MacroQuest's: `/notify TradeWnd TRDW_Trade_Button leftmouseup`. A child is named by its ScreenID or its XML item name, in any case (`CD_Yes_Button`, `TSEL_AcceptButton`, `BIGB_AutoButton`), and a page by its own name (`TBW_PersonalPage`). `listselect` counts the window's own rows (a merchant's in its own order, unusable items hidden unless Show All), not a pack's sorted or searched view, so a script gets the same row with or without a UI. What E3 uses runs from the client's state, the same with or without a UI loaded: trade and give accept and cancel; loot all and done; the confirmation's and large dialog's yes and no; task select (its list, accept, decline); the respawn window (its list, select); bank auto and done; tribute activate; raid lock and unlock; the merchant (its list, buy, sell, done); the quantity dialog (`QTYW_Slider newvalue`, accept); the inventory's coin buttons and Alt. Currency page (its list, reclaim, create item). The windows show the same selections. A script's or plugin's Yes on a destroy's or a guild disband's question is refused (only the player answers it). Anything else goes to the stock window when a UI is loaded. |
+| `/nomodkey <line>`, `/shiftkey <line>`, `/ctrlkey <line>` | Run a line with the modifier keys forced off, or Shift or Ctrl held, for the clicks it makes (MacroQuest's): `/shiftkey /itemnotify pack1 leftmouseup` picks up a whole stack. Without them a command's click reads the keyboard. |
 
 In a social's lines, `/pause` waits and `/timer` sets the button's cooldown ([docs/dev-ui.md](Developer-UI)).
 
@@ -451,6 +479,9 @@ These are not in Options > Keys.
 - **Mouse wheel** zooms between first person and the camera behind you.
 - **Right click** a player to open a menu (Hailstone's: the original opened a trader's shop, a buyer's barter
   window, or inspected the player); right click an item to use it.
+- **Hold the right button** on an item to see its display, or **Alt + left click** it: an inventory or bag slot, or
+  any window's item slot. Neither picks the item up. **Alt + left click** a buff icon (yours, the target's or your
+  pet's) for its Spell Info, which a right click offers in the buff's menu.
 - **Hold the left button** on an inventory or bag item, or drag it off the slot, and let go over a hot bar to make
-  a hot button for it. With Shift or Ctrl held, the button is for the slot instead of the item.
+  a hot button for it. With Alt held, the button is for the slot instead of the item.
 - In the map: wheel to zoom, drag to pan, right click for "Find a path here".

@@ -21,6 +21,25 @@ Use dot calls. Methods are grouped by service (`session`, `character`, `inventor
 `tasks`, `achievements`, `map`, `scripts`, `plugins`, `pregame`, `gamepad`, ...). The full generated mapping is in
 [UI API Reference](UI-API-Reference).
 
+## Layout profiles
+
+API 1.12 adds `hs.UI.layoutProfiles`. It is available to interface code during a character session. `List()` returns saved
+names for the active pack. `Preview(name)` returns
+`{name, width, height, windows, chat, rects}` or `nil, reason`.
+`rects` lists `{name, x, y, w, h}` window bounds in pixels at the saved screen size. An empty list means
+no window geometry is available. Previewing leaves the current layout in use. `Save(name[, overwrite])` returns `true` or
+`false, reason[, code]`. If a name is taken, the code is `"exists"`. Ask the player before retrying with
+`overwrite=true`.
+
+`Apply(name[, discard_unsaved])` needs a preview of that profile first, then reads the saved file again, so a
+later overwrite from another client is the one applied. If the current layout does not match
+a saved profile, it returns `false, reason, "unsaved"`. An interface can offer to save the current setup or retry
+with `discard_unsaved=true` after the player chooses to apply without saving. Apply and `Undo()` otherwise return
+`true` or `false, reason`. `CanUndo()` reports whether the current
+session has a previous layout to restore. `Generation()` increases when the new positions take effect
+at the start of the next UI frame. Open pack dialogs can use that signal to refresh their placement.
+Script and plugin callers cannot read or change the saved profiles.
+
 ## Chat tabs and windows
 
 `hs.UI.chat.Windows([into])` lists visible chat windows in slot order: `slot` identifies the window, `tab` is the
@@ -47,6 +66,13 @@ can move during the session.
 Tab records expose `unread` (also with flashing off), `flash`, `flashColor` (nil for red) and `highlighted` (draw the
 highlight this frame). A background message flashes the label every half second for five seconds, then leaves it
 highlighted until selected. Mutations need `commands`. Feature-check with `hs.UI.Supports('chat', 'SplitTab')`.
+
+`hs.UI.chat.Text(slot, version, names, timestamps, incremental, groups)` accepts an optional sixth argument.
+When true, a chat group occupies one STML entry. Its coloured heading shows the title and count in both states
+and carries a `WndNotify="1003,id"` disclosure link. An expanded group includes its messages on subsequent lines.
+An interface can use
+`hs.UI.chat.Link(slot, 1003, id)` to toggle the group in that tab. The toggle resets its cached text. Calls that
+omit the sixth argument receive the individual messages as ordinary lines.
 
 ## Optional world nameplate presentations
 
@@ -186,7 +212,10 @@ Only the display points the interfaces offer take actions and sections; any othe
 - `RaidWindow` `member_actions`;
 - `MapViewWnd` `controls`;
 - `MapViewWnd` `map.canvas`;
-- the map toolbar's buttons, `MapViewWnd` `toolbar.<button>` (`toolbar.zin`, `toolbar.mapcontrols`, ...).
+- the map toolbar's buttons, `MapViewWnd` `toolbar.<button>` (`toolbar.zin`, `toolbar.mapcontrols`, ...);
+- `UnitFrameManager` `addon.settings` in Modern, an add-on section with `after` placement and the frame's local ID.
+  The pack lists and draws only the section whose owner and ID match `context.frame`, the selected managed frame's
+  opaque key. Check for `ui.managed_frame_open` before registering this section. See [Unit Frame Manager](Plugins-and-Scripts#unit-frame-manager).
 
 `RegisterSection(window,section,'before'|'after'|'replace',id,callback[,options])` registers a drawing callback
 receiving `window,section,placement,context`. `DrawSection(window,section,placement,context)` is the presenter entry;
@@ -253,6 +282,11 @@ Callbacks run as their registered source, under the intersection of captured and
 
 ## Map overlays
 
+API 1.13 gives `hs.UI.map.DrawZone` (flat `hs.DrawZoneMap`) a ninth argument, `hovered`: true while the pointer
+is over the map canvas. With Labels off, the zone map then shows the label of the plugin mark under the pointer when
+that mark asks for it ([docs/plugins.md](Plugins-and-Scripts#spawns-on-the-maps) "Spawns on the maps"). The Modern and Gamepad maps pass their hover state; an
+older host ignores the argument.
+
 API 1.8 adds `hs.UI.map.RegisterOverlay(draw [, options])`, a drawing layer the client owns for the zone map
 (`hs.DrawZoneMap`) and the minimap (`hs.DrawMinimap`). An add-on draws there whatever copy of `map.lua` or
 `minimap.lua` draws the view, another add-on's included.
@@ -263,6 +297,10 @@ local handle, reason = hs.UI.map.RegisterOverlay(function(view)
   ui.DrawCircle(view.cx, view.cy, view.radius, 1, 1, 0, 0.6) -- a ring on the minimap's edge
 end, {priority = 0})
 ```
+
+Vanilla maps (`/mapfilter vanilla`, a server's `[map] vanilla`) call no overlays. Code that draws over a map itself,
+after `hs.DrawZoneMap` or `hs.DrawMinimap`, asks `hs.UI.map.Vanilla()` and leaves its marks out while it is true,
+keeping its text and controls.
 
 `view` is one plain table, read-only by convention:
 
@@ -419,6 +457,32 @@ API 1.6 adds `addons.Policy()` and `addons.PolicyAction(action, serial)` (flat `
 - Both are for the client's own interfaces: add-on or hand-placed interfaces and plugin or script code get nil and
   false, and cannot replace the "AddonPolicy" window ([docs/plugins.md](Plugins-and-Scripts#opt-in-add-on-policies) "Opt-in add-on policies").
 
+## Server Management
+
+The built-in Modern pack uses `serverManagement` for GM policy editing. The encounter grants access using the
+account's server-side status. This module is closed to add-on code and custom interface packs.
+
+- `Available()` reports whether the client can request the server's policy. `Open()` requests the first snapshot
+  or refreshes the current snapshot when `reload_required` is set. It also succeeds if the request is already pending
+  or the current snapshot is usable.
+- `CanonicalCommandName(name)` resolves a command spelling as the policy parser does, including RoF2 abbreviations.
+- `AddonTlos(source[, request])` returns a manifest review record for a GitHub add-on while a GM snapshot is open.
+  The record contains `repo`, `version`, and `status` (`unchecked`, `pending`, `ready`, or `unavailable`). Optional
+  `required_tlos` and `suggested_tlos` arrays are absent when the manifest does not declare them. Set `request`
+  to true after an explicit review action to fetch the manifest. No package is downloaded or installed.
+- `View([known_serial[, known_catalog_serial]])` returns `nil` without an authorized snapshot. The result has
+  `serial`, `catalog_serial`, `revision`, `file_revision`, `message`, `saving`, `reload_required`, and `reloading`.
+  A new snapshot serial adds `minimum_status`, `reloaded`, and `fields` (an array of `{section, key, value}`).
+  `reloaded` indicates that a policy refresh replaced an open snapshot. A new snapshot or catalog serial adds
+  `commands` (an array of `{name, description, origin, aliases, groups}`) and `tlos`
+  (an array of `{name, description, origin}`, with `origin` equal to `builtin` or `addon`).
+  The catalogs can update during a draft edit.
+  During a zone transfer the result contains only `paused = true` so the window can retain its draft while hidden.
+- `Save(revision, edits)` sends only edited `{section, key, value}` records and returns whether submission started.
+  Success supplies a new snapshot serial. A stale or unconfirmed save requires an `Open()` refresh before the next
+  save. The window retains the current snapshot and draft in the meantime. An empty value is an explicit edit.
+- `Close()` clears the visible management session. The client can request a fresh snapshot on the next open.
+
 ## Class names
 
 API 1.7 adds `character.ClassName(id[, short])` (flat `hs.ClassName`) and `character.ClassNamesRevision()`
@@ -435,6 +499,12 @@ API 1.10 adds an optional argument to `map.ZoneName` (flat `hs.ZoneName`): `Zone
 number that changes on every entry into the world, the same zone again included, and is nil outside the world.
 Without the argument it returns the name and short name as before. Compare it for equality only. The packs' map
 windows keep their zoom and centre while closed and reset them when it changes; an older host returns no third value.
+
+## Vanilla maps
+
+API 1.11 adds `map.Vanilla()` (flat `hs.MapVanilla`): true while the maps are vanilla (`/mapfilter vanilla`, or a
+server's `[map] vanilla`). The maps then draw only their lines and call no overlays; a pack or add-on that draws its
+own marks over a map leaves them out, keeping its text and controls ([docs/plugins.md](Plugins-and-Scripts#vanilla-maps) "Vanilla maps").
 
 ## Discovering optional features
 
@@ -466,6 +536,94 @@ needs a new major and an explicit migration.
 
 The API version is independent of the Hailstone release and the plugin SDK ABI, and describes host support, not a
 server's. Flat `hs` bindings use the same guarded closures as the namespaced methods.
+
+API 1.13 adds:
+
+- `procRate` and `procLevel` on `hs.DisplayItemData(n)`'s record: the proc's rate modifier (signed) and the level the
+  wearer needs for it to proc, both 0 without a proc.
+- `hs.UI.character.GaugeValues(eqType[, petIndex[, requestExact]])` (flat `hs.GaugeValues`): a group member's HP,
+  mana or endurance, or a pet's HP, as `current, maximum, percent`, each nil when the server sent no such reading.
+- `hs.UI.chat.Timestamps(slot)` and `hs.UI.chat.SetTimestamps(slot, format)` (flat `hs.ChatTimestamps` and
+  `hs.ChatSetTimestamps`): the timestamp format of a window's selected tab (`"off"`, `"12h-seconds"`, `"24h-minutes"`
+  or `"24h-seconds"`), kept per tab.
+- `hs.UI.chat.FontFace(slot)` and `hs.UI.chat.SetFontFace(slot, face)` (flat `hs.ChatFontFace` and
+  `hs.ChatSetFontFace`): the font face of a window's selected tab, a family of the UI font list (`""` for the UI's
+  own), kept per tab. `ui.PushChatFont(index, face)` draws in it at that chat font's size; a face not loaded draws in
+  the UI's.
+- The `unavailable` field of `hs.UI.hotbars.Info` (flat `hs.HotButtonInfo`): true for a Slam binding the current
+  form cannot use, so the interface can dim it.
+- The `cooldownLeftMs` field of an item record (`hs.Item`, `hs.BagSlotItem`, `hs.SlotItem`): a live inventory
+  item's recast time left in milliseconds, beside `cooldown`; both are absent while the item is not cooling.
+- `hs.UI.chat.TextFilters()` (flat `hs.ChatTextFilters`): MacroQuest's `/filter name` texts, as `on, texts`. A
+  game chat line that starts with a text (case ignored), or contains one that starts with `*` (the rest, case kept),
+  is hidden from the chat windows while `on` is true.
+- `hs.UI.chat.SetTextFiltersOn(on)`, `hs.UI.chat.AddTextFilter(text)` and `hs.UI.chat.RemoveTextFilter(text)` (flat
+  `hs.ChatSetTextFiltersOn`, `hs.ChatAddTextFilter` and `hs.ChatRemoveTextFilter`): `/filter name on|off`, `add` and
+  `remove`. Adding gives false for an empty text, `"*"` alone (it would hide every line) or one already listed, and removing false for one not listed (case
+  ignored). The texts are shared by every character.
+- The `left` field of `hs.UI.spells.GemInfo` (flat `hs.GemInfo`): a memorized gem's recast time left in milliseconds,
+  from the timer its cool-down overlay draws (0 when ready).
+- `hs.UI.spells.SpellDetails` (flat `hs.SpellDetails`) text follows the character's **Show extended spell data**
+  option (`show_extended_spell_data`, on by default): with it, recovery, recast, range, effect slots and the landing
+  and wear-off messages follow the original's lines.
+- For the Hotbar Manager, in `hs.UI.hotbars`: `PageInfo(bar, page, slot [, into])` (any page's slot, without turning
+  the bar), `ActionSpec(bar, page, slot)` (a slot's exact contents, to stage a move) and `SwapActions(moves [,
+  validateOnly])` (staged slot moves, checked against those contents and saved at once); `Paging(bar)`,
+  `SetPaging(bar, rules)` and `Context()` (Hailstone's paging rules and the state they test); `SetSetting(bar, name,
+  value)` (a stock bar setting, as the bar's menu sets it); `FlushLayout()` and `ui.FlushSettings()` (the
+  character's layout and pack settings written now); and `Bindings(op, ...)` (the manager's key binding draft).
+  `SetPaging`, `SetSetting` and `FlushLayout` need the commands capability and `SwapActions` the actions one;
+  `FlushLayout`, `ui.FlushSettings` and `Bindings` answer only the built-in interface.
+- The `outOfRange` field of `API.hotbars.Info` and `API.hotbars.PageInfo`: true when a spell gem's known recipient
+  is nearer than its minimum or farther than its maximum range. It is false for unknown recipients, non-spell
+  actions and self or ground-targeted spells. The cue only affects appearance. It is worked out only once the pack
+  has called `hs.UI.hotbars.CheckRange(true)` in the same frame (flat `hs.HotBarCheckRange`; every frame starts with
+  it off), so a pack whose cue is off pays nothing for it; otherwise it is false.
+- The ninth argument of `hs.UI.map.DrawZone` (flat `hs.DrawZoneMap`), `hovered`: true while the pointer is over
+  the map canvas, so that with Labels off a plugin mark that asks for it shows its label on hover (see "Map
+  overlays").
+- `hs.UI.hotbars.SettingsRevision()` (flat `hs.HotBarSettingsRevision`): a number that changes whenever something a
+  bar's settings are read from changes: the pack's settings (`ui.SetSetting`, a character's file loaded), the
+  character's UI.ini and the paging rules. A pack that keeps what it read reads again only when it changed; a bar's
+  shown state is the window's own and is not counted.
+- `hs.UI.hotbars.Paging(bar [, into])` and `hs.UI.hotbars.Context([into])` refill and return a plain `into` table
+  when supplied, so a draw loop can reuse its records. Without the optional table, each call returns a fresh one.
+- `previousName`, the sixth argument of `hs.UI.buffs.Slot` (flat `hs.BuffSlot`): the name the slot returned last.
+  While the name is unchanged, the call returns that same string, so a window that polls each frame makes no new
+  one.
+- `presentationDetails`, the fifth argument of `hs.UI.buffs.Slot` (flat `hs.BuffSlot`), a Hailstone extension for
+  layouts beyond the stock tray's: when true, two results follow the others, `nominalMs` (a timed effect's full
+  duration for a progress bar, nil for a permanent one) and `counterType` (the short cure type label of the counter
+  overlay, such as `"D"` for disease, nil without one). For the player's buff and song windows it also gives each
+  button's own counters and hits, whether or not the stock counter options are on, where RoF2's buttons show the
+  counters summed over every copy of the spell and follow those options. `nominalMs` is the spell's duration at the
+  buff's caster level by the player's own formula, never shorter than the time the server sent ([docs/unknowns.md](Known-Gaps)
+  "Buff tray nominal duration").
+- `fraction`, the fifth argument of `hs.UI.spells.GemOverlay` (flat `hs.GemOverlay`): the `overlay` fraction
+  `hs.UI.spells.GemInfo` gave for the same gem in the same frame, so the rectangle is placed without reading the gem
+  again. Out of 0..1 or not a number, it is ignored.
+- `previous`, the third argument of `ui.GetSetting(key, default, previous)`: the string the call returned last.
+  While the saved value still matches, that same string is returned.
+- `ui.GetIO().fontRevision`: a number that changes when the font atlas is rebuilt or the minimum text size changes,
+  for caches of text measurements and clipped labels.
+- `hs.UI.character.PulsingSong()` (flat `hs.PulsingSong`), a Hailstone extension: `spellId, name` for the local
+  bard's repeating song after the initial cast, or nil during the initial cast, after the song ends and outside the
+  zone. The spell-bar refresh confirms that the song pulses; when the server sends none, the client goes by the cast
+  ETA for an eligible song it still tracks.
+- For the Unit Frame Manager ([docs/plugins.md](Plugins-and-Scripts#unit-frame-manager) "Unit Frame Manager"): `ui.managed_frame_register(id, descriptor)`,
+  `ui.managed_frame_unregister(id)` and `ui.managed_frames()` (an add-on's own frames in the manager);
+  `ui.managed_frame_settings(id)` (the player's choices for one); `ui.managed_frame_set_settings(key, values)` (the
+  built-in interface only); `ui.managed_frame_publish_rect(id, x, y, width, height)` and
+  `ui.managed_frame_rect(key)` (a drawn frame's rectangle, for another to attach to); `ui.managed_frame_revision(id)`
+  (the active registration's identifier and the settings revision, to keep a settings table until either changes;
+  with no argument, a revision for the registry); `ui.managed_frame_open(id)`
+  (opens the manager on the add-on frame's **Add-on Settings** page, the `UnitFrameManager` `addon.settings`
+  section). The built-in interface's side of that request is its own: `ui.window(name, draw, true)`, a third
+  argument only the built-in interface's `Unit Frame Manager` window may give, makes that window the presenter
+  `ui.managed_frame_open` looks for, and `ui.managed_frame_take_open()`, which add-ons do not see, gives it the
+  requested frame's key and clears the request while it draws.
+
+Check `API.version.minor >= 13` (or feature-check the method) before relying on them.
 
 ## Service policy and observed identities
 

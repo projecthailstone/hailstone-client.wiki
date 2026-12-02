@@ -99,6 +99,7 @@ AI-assisted changes are welcome under the same rules; the person submitting them
 
 - One topic per commit. The subject says what changed ("Spell book: a right click moves spells between slots"); the body says why and what was checked.
 - Keep pull requests focused. Describe what changed and why, and note how you tested.
+- A new built-in Lua window is backed by C++ data. A pull request that adds a window or changes a per-frame UI path gives its allocation and frame-time numbers. See [Lua UI performance](Developer-UI#lua-ui-performance).
 - Do not commit build output, logs, captures containing account data, passwords, auth keys or anything from your game folder.
 
-By contributing you agree that your work is released under the GNU General Public License, version 2 or (at your option) any later version ([LICENSE](https://github.com/projecthailstone/hailstone-client/blob/main/LICENSE)), with the plugin and add-on exception in [NOTICE.md](https://github.com/projecthailstone/hailstone-client/blob/main/NOTICE.md). Changes to [sdk/](https://github.com/projecthailstone/hailstone-client/tree/main/sdk) are released under its MIT licence ([sdk/LICENSE](https://github.com/projecthailstone/hailstone-client/blob/main/sdk/LICENSE)).
+By contributing you agree that your work is released under the GNU General Public License, version 2 only ([LICENSE](https://github.com/projecthailstone/hailstone-client/blob/main/LICENSE)), with the plugin and add-on exception in [NOTICE.md](https://github.com/projecthailstone/hailstone-client/blob/main/NOTICE.md). Changes to [sdk/](https://github.com/projecthailstone/hailstone-client/tree/main/sdk) are released under its MIT licence ([sdk/LICENSE](https://github.com/projecthailstone/hailstone-client/blob/main/sdk/LICENSE)).

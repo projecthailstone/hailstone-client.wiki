@@ -25,6 +25,7 @@ These pages are built from the repository's `docs/` folder by `tools/sync_wiki.p
 
 - [Plugins, MacroQuest Lua scripts and the server's rules](Plugins-and-Scripts)
 - [Scripting and plugin reference](Scripting-Reference)
+- [Startup and zone command files (.cfg)](Startup-Command-Files)
 - [Developer UI](Developer-UI)
 - [Modular UI API](UI-API)
 - [UI API Reference](UI-API-Reference)

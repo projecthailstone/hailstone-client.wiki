@@ -23,7 +23,7 @@ What `src/net/world_packets.*` and `src/net/zone_packets.*` encode and decode, a
 3. C→W `OP_World_Client_CRC1/2/3` after each character list, and CRC1 again before every `OP_EnterWorld`.
 4. C→W `OP_WorldClientReady` (empty) once the character select screen is up, after the first list's checksums. EQEmu's world eats it.
 5. Character creation (section 3).
-6. C→W `OP_EnterWorld` (72 B). W→C `OP_MOTD`, `OP_SetChatServer`, `OP_SetChatServer2`, (an `OP_GroupUpdate` for grouped characters), then `OP_ZoneServerInfo` or `OP_ZoneUnavail`.
+6. C→W `OP_EnterWorld` (72 B). W→C `OP_MOTD`, `OP_SetChatServer`, `OP_SetChatServer2`, (an `OP_GroupUpdate` for grouped characters), then `OP_ZoneServerInfo` or `OP_ZoneUnavail`. An `OP_ZoneServerInfo` at any other time (before `OP_EnterWorld`, or a second one) is logged and ignored.
 7. C→W `OP_WorldComplete` (empty). World closes the connection (EQEmu: `eqs->Close()`). The client connects to the zone only after world has dropped the link, and gives up after 30 s ("World did not drop the connection"). Without it, EQEmu drops the idle world client about 3 s later.
 
 While zoning (`LoginInfo::zoning = true`), world skips the guild list and character list. The client re-sends CRC1 and `OP_EnterWorld` with the name world sent in its `OP_EnterWorld`.
@@ -119,7 +119,7 @@ It sends no `OP_SaveOnZoneReq` / `OP_DeleteSpawn`. Outside the game (character s
 | Packet | Dir | Opcode | Layout as implemented |
 |---|---|---|---|
 | SendLoginInfo | C→W | 0x7a09 | 464 B. +0 `char[64]` "account\0key\0"; +64 `char[124]` custom-files key (NUL-terminated, so at most 123 characters; empty normally); +188 u8 zoning; +192 u8 0xcc; rest 0 |
-| LogServer | W→C | 0x7ceb | 560 B. +4 u8 pvp, +8 u8 enable_FV, +36 `char[32]` world short name |
+| LogServer | W→C | 0x7ceb | 560 B. +4 u8 pvp, +8 u8 enable_FV, +36 `char[32]` world short name (`__ServerName`, the chat log's and mail's server name; OP_SetChatServer2's name is only the chat login's) |
 | ApproveWorld | W→C | 0x7499 | 544-byte constant; not decoded |
 | EnterWorld | W→C | 0x578f | cstr name |
 | PostEnterWorld | W→C | 0x6259 | empty |
@@ -230,7 +230,7 @@ own-corpse and leadership checks and the next zone's entry use it.
 | Packet | Dir | Opcode | Layout |
 |---|---|---|---|
 | TargetMouse | C→Z | 0x075d | 4 B: u32 new target (0 = none). Sent on every target change |
-| TargetCommand | both | 0x58e2 | 4 B: u32 target. The server echoes it when it accepts a target (and sends it for pets); refused targets get "You cannot see your target" |
+| TargetCommand | both | 0x58e2 | 4 B: u32 target. Clicking the target's target HP gauge requests this ID. The server echoes an accepted ID (and can send one for pets). The client selects a known spawn and sends TargetMouse when the selection changes; an ID of 0 or an unknown one leaves the selection alone (CEverQuest::HandleWorldMessage sets it only when GetSpawnByID finds the spawn). The server reports "You cannot see your target" on refusal and the selection stays in place. |
 | AutoAttack / AutoAttack2 | C→Z | 0x109d / 0x3526 | 4 B each: u32 1 on / 0 off; both sent when the attack flag changes. EQEmu reads byte 0 of AutoAttack and ignores AutoAttack2 |
 | Consider | both | 0x742b | 20 B: u32 player, u32 target, u32 faction, u32 level, u8 pvp, 3 B. See note 1 |
 | ConsiderCorpse | C→Z | 0x5204 | Same 20 B layout as Consider, with the player and corpse IDs and the remaining fields zero |
@@ -293,6 +293,15 @@ From EQEmu's source; tests: `tests/hover_respawn_test.cpp`.
 #### Combat: resurrection while hovering
 
 A resurrection uses the ordinary `OP_RezzRequest` / `OP_RezzAnswer` confirmation, even when no refreshed respawn window arrives.
+The question follows Handle_OP_RezzRequest @0x4bead0. An offer whose name at +0x18 is not the local character's
+(compared without case; EQEmu puts the corpse owner's name there) is ignored. Otherwise the spell at +0x9c picks the
+text, each with the caster's trimmed name (+0x5c): eqstr 9046 for an invalid spell or one missing from the spell
+table; eqstr 3563 for a spell with SPA 332 (summon to corpse); else eqstr 9047 with the spell's name and its first
+base value as a plain integer (no range check, and no need for the resurrection SPA; it is the field EQEmu's
+Client::OPRezzAnswer takes as the XP percentage). eqstr 4632 then goes to chat in colour 0x108, and the question is a
+Yes / No ConfirmationDialog (0x67, flags 0xc) with a 300 s limit, answered No when it runs out. When the game folder
+lacks one of these strings the client shows the original's English text for it. The amount of XP on the corpse stays
+server-side.
 
 - **Yes, same zone.** While hovering, Yes to an offer whose zone dword (+4, zone and instance) is the current zone records consent locally and enables the reserved final resurrection option. It sends nothing and does not restart the countdown. Checked: ConfirmationDialog_HandleResponse @0x52d540 case 0x67.
 - **Yes, another zone or instance:** echoed in `OP_RezzAnswer` at once.
@@ -317,7 +326,7 @@ Consent rules:
 | ItemLinkResponse | Z→C | 0x70c0 | same as ItemPacket with type 0 (`SendItemPacket(0, inst, ItemPacketViewLink)`) |
 | MoveItem | both | 0x32ee | 28 B: InventorySlot from, InventorySlot to, u32 count. See note 1 |
 | DeleteItem | both | 0x18ad | same 28 B; the server's resync sends {slot, invalid, 0xffffffff}; the client takes -count off the stack and removes an emptied one |
-| DeleteCharge | Z→C | 0x01b8 | encoded as OP_MoveItem |
+| DeleteCharge | Z→C | 0x01b8 | MoveItem layout. Spends one charge on an item that stays in inventory |
 | MoneyUpdate | Z→C | 0x640c | 16 B: u32 platinum, gold, silver, copper carried |
 | LootRequest | C→Z | 0x0adf | 4 B: u32 corpse spawn id. The server echoes it after the item packets |
 | MoneyOnCorpse | Z→C | 0x5f44 | 20 B: u8 response (0 someone else, 1/3 ok, 2 not now, 4 hostiles, 5 too far, 6 all items sent), u8 0x42/0x5a, u8 0xef/0x40, u8, u32 pp, gp, sp, cp (the coin is already added to the player) |
@@ -331,7 +340,8 @@ Consent rules:
 
 1. MoveItem. InventorySlot = i16 type (0 possessions, 1 bank, 2 shared bank, 3 trade, 4 world, 5 limbo, 9 merchant, 11 corpse), i16, i16 slot, i16 bag sub-slot (-1), i16 augment (-1), i16.
    - Client: count 0 = move/swap a whole item; a count only for stack merges/splits. to = {-1, -1, -1, -1, -1} destroys (`DestroyHeldItemOrMoney`).
-   - Server: to invalid deletes (count = charges for OP_DeleteCharge), else a swap/merge.
+   - Server `OP_MoveItem`: to invalid removes the item, else a swap/merge.
+   - Server `OP_DeleteCharge`: EQEmu sends `{from, invalid, 0xffffffff}` once per charge spent on a retained non-stackable item. When it removes an expended item, it sends `OP_MoveItem`.
 2. LootItem: the corpse slot is 23..56, the header slot of the loot item packet (type 11). Auto loot 1 = into the inventory, 0 = cursor; the server refuses a cursor loot while the cursor is full. Echoed when looted; then the item arrives as an item packet.
 3. AugmentItem: the host serial is instance id, parcel id, ignored by the server. The distiller is (-1, -1, 0xffff and 2 unwritten bytes) when none. The cursor augment is never named. No reply packet: the server answers with OP_ItemPacket 0x67 (the host rebuilt, same serial), OP_MoveItem / OP_DeleteItem, OP_ItemPacket 0x6a (an augment back on the cursor) or red chat.
 4. AugmentInfo request: the augment's SolventItemID and the display's index, the rest 0. Reply: the solvent's name, shown as eqstr 5881 (13325 when the last field is 55, never from EQEmu).
@@ -389,8 +399,8 @@ Only OP_ShopPlayerBuy/Sell (field copies) and OP_CancelTrade have a RoF2 transla
 
 1. ShopRequest stock: item packets type 0x64 (header slot type 9, slot = instance id = merchant slot, price = per-unit copper, merchant_slot = stock, -1 unlimited).
 2. ShopPlayerBuy reply: the item arrives first as an item packet type 0x67. There is **no** OP_MoneyUpdate: the client takes the price itself (smallest coins first; the split may differ from the server's, the total agrees) and prints 1437 "You give%1 to %2." in the Merchants colour 0x114. Wave 0x8a (the cash register) plays only when the purse could pay; otherwise the coin is zeroed silently (FinishBuyingItem @0x6ef220, also a trader purchase, TraderShop 10 method 0).
-3. TradeRequest C→Z is sent on a left click on a spawn while holding an item or coin (within AvatarHeight + 20, 12294). Banker-type classes 40/63/64/66/74 refuse (8505). Z→C (a player asks): the client opens its trade window and replies with the Ack if it can trade.
-4. TradeRequestAck: for an NPC the server answers itself ({me, NPC}). After the Ack for a pending request, the client opens the window and moves the held item (OP_MoveItem cursor → {3, slot}, count 0; a stack merges first) or coin (OP_MoveCoin cursor → trade) into the offer. NPCs get four slots and players get eight.
+3. TradeRequest C→Z is sent on a left click on a spawn while holding an item or coin (within AvatarHeight + 20, 12294). Hailstone measures reach to the lower body of a grounded NPC for hand-ins ([docs/mechanics.md](Mechanics), "Trades out of reach"). Banker-type classes 40/63/64/66/74 refuse (8505). Z→C (a player asks): the client opens its trade window and replies with the Ack if it can trade.
+4. TradeRequestAck: for an NPC the server answers itself ({me, NPC}). After the Ack for a pending request, the client opens the window and moves the held item (OP_MoveItem cursor → {3, slot}) or coin (OP_MoveCoin cursor → trade) into the offer. Clicking an NPC with a held item puts it in the first free Give slot. Clicking an empty Give slot uses that slot. Both moves send count 0 to offer the whole cursor item. NPCs get four slots. Player trades have eight slots and merge matching stacks first, sending the quantity moved when merging. A click on an empty player trade slot also goes through that first-free/merge path in Hailstone, unlike the original, whose CInvSlot::HandleLButtonUp @0x695670 (trade branch at @0x6963d2) moves the cursor item into the clicked empty slot for player trades too ([docs/todo.md](To-Do)).
 5. CancelTrade: the client prints 1448/1450 and sends its own cancel back while a partner is set. Refunds come as item packets and OP_MoneyUpdate, then OP_FinishWindow/2 (empty).
 6. Say links: EQEmu say links are item links to item 0xF423F with the phrase id in augment 1 (augment 2 for silent links).
 
@@ -474,7 +484,7 @@ The online client never finishes a cast itself: it gates the cast, starts its ca
 | ManaChange | Z→C | 0x5467 | 20 B (above). keep casting 0 = the spell bar enable that ends the cast (slot = the gem, `FindMemmedSpellBySpellID`); keep casting 1 with slot −1 = the periodic mana/endurance update (`CheckManaEndUpdate`, twice per 6 s tick) |
 | ManaChange | C→Z | 0x5467 | **empty**: interrupt my cast (`/stopcast`, StopSpellCast reason 0) |
 | MemorizeSpell | both | 0x217c | 16 B: u32 slot (book slot for scribing, else gem), u32 spell, u32 scribing (0 scribe, 1 memorize, 2 forget, 3 spell bar refresh, server only), u32 reduction (ms off the recast). C→Z 0/1/2 after the client's own countdown; Z→C echoes 0/1/2 and sends 3 after each successful cast |
-| InterruptCast | Z→C | 0x048c | u32 spawn, u32 eqstr id, then NUL-terminated arguments. To the caster: 8 B, e.g. 439 "Your spell is interrupted."; to others: the caster's name as %1 |
+| InterruptCast | Z→C | 0x048c | u32 spawn, u32 eqstr id, then NUL-terminated arguments (Hailstone keeps the first 9, the formatter's %1..%9). To the caster: 8 B, e.g. 439 "Your spell is interrupted."; to others: the caster's name as %1 |
 | Action | Z→C | 0x744c | 56 B (ActionAlt_Struct): u16 target, u16 source, u16 level, u32 0, f32 instrument mod, f32 force, f32 hit heading, f32 hit pitch, u8 type (231 spell), u32 damage (0), u16, u32 spell, u8 spell level, u8 effect flag (4 = landed), u8 gem, InventorySlot, u32 item cast type. Once when the spell goes off and again with flag 4 when it lands |
 | Damage (spell) | Z→C | 0x6f15 | as above with type 231: the client prints the landing text from it (`ReportSuccessfulHit`). See note 1 |
 | Buff | both | 0x659c | 100 B: u32 entity, SpellBuff (88 B), u32 slot, u32 fade. See note 2 |
@@ -533,6 +543,7 @@ Server side: zone `Handle_OP_Group*` (client_packet.cpp), `Group::*` (groups.cpp
 | GroupMentor | C→Z | 0x3342 | 68 B: i32 percent, `char[64]` name ("" clears) |
 | GroupRoles | both | 0x70e2 | 148 B: `char[64]` member, `char[64]` leader, 3 × u32, i32 role at +0x8c (1 Main Tank, 2 Main Assist, 3 Puller), u8 on at +0x90 (0 clear, 1 assign), 3 B padding (note 6) |
 | MobManaUpdate / MobEnduranceUpdate | Z→C | 0x2404 / 0x1c81 | 3 B: u16 spawn, u8 percent; group members' mana and endurance |
+| HsGroupVitalsRequest / HsGroupVitals (Hailstone) | C→Z / Z→C | 0x143c / 0x143d | Request: u32 magic `HSPV`, u16 version 1. Reply: same header, u16 count (0–12), then count × {u32 spawn id, i64 current HP, i64 max HP, i64 current mana, i64 max mana, i64 current endurance, i64 max endurance}. A zero maximum means the resource is unavailable. Settings reply bit 3 enables requests. |
 | MobHealth | Z→C | 0x37b1 | 3 B (above); group members' HP percentages come this way too |
 
 1. GroupFollow: the client copies the u32 at +148 of the invitation (past EQEmu's 148 bytes; sent as 0). Accept with GroupFollow when the invitation came as 0x6110, else GroupFollow2. EQEmu echoes it to the inviter.
@@ -713,15 +724,15 @@ OP_TradeSkillCombine (above) goes out; the server's empty OP_TradeSkillCombine e
 
 | Packet | Dir | Opcode | Layout |
 |---|---|---|---|
-| TaskDescription | Z→C | 0x3714 | u32 slot, u32 task id, u8 open journal, u32 type (0 task, 1 shared, 2 quest), u32 reward type; title; u32 duration, u32 duration code, u32 elapsed seconds (the RoF2 translator turns the start time into elapsed time); description; u8 has rewards, u32 coin, u32 xp, u32 faction; reward text; reward item link; u32 points; u8 reward selection |
+| TaskDescription | Z→C | 0x3714 | u32 slot, u32 task id, u8 open journal, u32 type (0 task, 1 shared, 2 quest; a slot outside types 0/1 slot 0 or types 2/3 slots 0..28 is dropped), u32 reward type; title; u32 duration, u32 duration code, u32 elapsed seconds (the RoF2 translator turns the start time into elapsed time); description; u8 has rewards, u32 coin, u32 xp, u32 faction; reward text; reward item link; u32 points; u8 reward selection |
 | TaskActivity | Z→C | 0x08d3 | u32 slot, u32 type, u32 task id, u32 element, u32 step; short form (25 B, a hidden element): u32 0xffffffff, u8 optional; else i32 element type, u8 optional, i32 0, target name, counted item list, i32 goal, counted skill list ("-1"), counted spell list ("0"), zones, i32 dz switch, description override, i32 done, u8 1, zones again |
 | CompletedTasks | Z→C | 0x4eba | u32 count, {u32 task id, title, u32 completed time} (the 50 most recent) |
-| TaskSelectWindow / SharedTaskSelectWindow | Z→C | 0x705b / 0x48a2 | u32 count, u32 type, u32 giver spawn; per task: u32 id, f32 reward multiplier, u32 duration, u32 duration code, title, description, u8 reward preview, u32 elements, per element: i32 index, i32 type, i32 0, target, counted items, i32 goal, counted skills, counted spells, zones, description, zones (up to 40 tasks) |
+| TaskSelectWindow / SharedTaskSelectWindow | Z→C | 0x705b / 0x48a2 | u32 count, u32 type, u32 giver spawn; per task: u32 id, f32 reward multiplier, u32 duration, u32 duration code, title, description, u8 reward preview, u32 elements, per element: i32 index, i32 type, i32 0, target, counted items, i32 goal, counted skills, counted spells, zones, description, zones (up to 40 tasks; more than 256 elements in a task refuses the packet, Hailstone's limit) |
 | AcceptNewTask | C→Z | 0x0a23 | 12 B: u32 the selection's type, u32 task id (0 declines), u32 giver |
 | SharedTaskAcceptNew | C→Z | 0x6646 | 20 B: 0, 0, u32 giver, u32 task id, f32 reward multiplier |
 | CancelTask | both | 0x39f0 | 8 B: u32 slot, u32 type. C→Z abandons; Z→C removes the task |
 | TaskHistoryRequest | C→Z | 0x5f1c | 4 B: the completed list index |
-| TaskHistoryReply | Z→C | 0x3d05 | u32 index, u32 count; per completed element: u32 type, target, counted items, u32 goal, counted "-1", counted "-1", zones, u32 0, description, u8 '1', zones |
+| TaskHistoryReply | Z→C | 0x3d05 | u32 index (50 or more is ignored), i32 count (the first 20 are read, as in the original); per completed element: u32 type, target, counted items, u32 goal, counted "-1", counted "-1", zones, u32 0, description, u8 '1', zones |
 | TaskActivityComplete | Z→C | 0x5e19 | 24 B: index, type, task id, element, completed (0 failed), stage completed. The client shows 6005 "Task Stage Completed", or 6003 / 6004 with the title, as large on-screen text |
 | TaskRequestTimer | Z→C | 0x7a48 | 4 B: milliseconds before another shared task request |
 | TaskTimers | C→Z | 0x2b0f | empty (/tasktimers) |
@@ -931,6 +942,15 @@ The language part is 1411 " in <language>," (language names from the client's ta
 | Consent / ConsentDeny | C→Z | 0x1fd1 / 0x7a45 | the name, NUL-terminated |
 | SpawnAppearance 21 / 24 | C→Z | 0x0971 | anonymous flags (1 anonymous, 2 roleplaying) / AFK; other spawns' 18 linkdead, 20 GM, 22 guild id, 23 guild rank, 52 guild show, 53 offline mode update `game::Spawn` (the guild lines: Guilds below) |
 
+#### Chat: /who race labels
+
+The stock chat lines and the `raceName` field returned by `hs.WhoResults()` use the race id sent in
+`WhoAllResponse`, which may be the player's current illusion. As `HandleWhoAllResponse` (`0x4bc010`) does, a
+playable race takes the client's own name (`CharacterZoneClient_GetRaceDescription`) and any other race the name
+in `dbstr_us.txt` type 11 (`GetRaceDesc` at `0x515ce0`). Where RoF2 would print a missing, empty or `UNKNOWN RACE`
+entry as it stands, Hailstone deliberately uses its built-in race label instead: `Tree` for the Illusion Tree model
+(143), or `Race <id>` for an otherwise unknown id. A zero race id has an empty label.
+
 #### Chat: /who friends
 
 `/who friends` (also the localised `friend` word and `/who all friends`) sends the saved list through FriendsWho instead of WhoAllRequest.
@@ -1039,7 +1059,7 @@ DNS runs off the frame thread; commands typed meanwhile wait for the login. Ever
 |---|---|---|---|
 | MailLogin | C→UCS | 0x01 | 0, "<mail prefix>.<short>.<name>", "<type><8 hex key>" |
 | Mail | C→UCS | 0x02 | 0, command text: "join a, b", "leave a", "leaveall", "list", "announce", "<n> text" (channel n), "buddy [-]name", "ignoreplayer [-]name", "afk on silent" |
-| Mail | UCS→C | 0x02 | the joined channels, comma-separated, in /1../10 order |
+| Mail | UCS→C | 0x02 | the joined channels, comma-separated, in /1../10 order (Hailstone keeps the first 64 names) |
 | ChannelMessage | UCS→C | 0x03 | channel, "short.Name", text, ["SPAM:0:"]; channel "" = the server's own text. Shown as 6723 "%1 tells %2, '%3'" with "channel:n" (6722 for our own) |
 | ChannelAnnounceJoin / Leave | UCS→C | 0x04 / 0x05 | channel, name |
 | Buddy | UCS→C | 0x06 | u8 1 added / 0 removed, name (the whole list at login) |
@@ -1077,9 +1097,9 @@ Tried live against EQEmu with two clients (playprobe `--duel`, `--duel-wait`, `-
 | ReadBook | C→Z | 0x72df | 8216 B: u32 window 0xffffffff, slot {i16 slot, i16 sub, i16 aug −1, i16 0}, u32 book type, u32 target, u8, u8, char[8194] the item's book file |
 | ReadBook | Z→C | 0x72df | the same struct with the text; type 0 note, 1 book, 2 item info |
 | RequestTitles / SendTitleList | C→Z / Z→C | 0x6344 / 0x2d08 | empty / {u32 count, count × {u32 id, prefix, suffix}}: the titles we may take (`net/player_packets.h`) |
-| AltCurrency | Z→C | 0x6b6d | mode 8: u32 count, count × 25 B {currency, 1, currency, item id, icon, stack size, u8 shown}; mode 7 (88 B): `char[64]`, currency, 1, amount, 2 × u32 |
-| AltCurrencyReclaim | C→Z | 0x0339 | 16 B {currency, 0, count, flag: 1 put the cursor item in, 0 take `count` out} |
-| AltCurrencyMerchantRequest / Reply | C→Z / Z→C | 0x5409 / 0x27a2 | u32 npc / text "cur\|1\|cur\|n" then "^name\|item\|cost\|0\|1\|races\|classes" per item |
+| AltCurrency | Z→C | 0x6b6d | mode 8: u32 count, count × 25 B {currency, sub id (EQEmu: 1), currency, item id, icon, stack size, u8 shown}; mode 7 (88 B): `char[64]`, currency, 1, amount, 2 × u32 |
+| AltCurrencyReclaim | C→Z | 0x0339 | 16 B {currency, sub id (the populate entry's first two words), count, flag: 1 put every carried item of it in (worn, packs and bags, cursor; EQEmu's NukeItem), count 0 (Send_OP_AltCurrencyReclaim_00690820); 0 take `count` out (0x6905f0)}. Reclaim is enabled while the currency has an item id, Create Item also needs a nonzero amount (CInventoryWnd 0x690100) |
+| AltCurrencyMerchantRequest / Reply | C→Z / Z→C | 0x5409 / 0x27a2 | u32 npc / text "cur\|1\|cur\|n" then "^name\|item\|cost\|0\|1\|races\|classes" per item (Hailstone keeps at most 4096) |
 | AltCurrencyPurchase / SellSelection / Sell | C→Z | 0x3788 / 0x532a / 0x40b6 | 12 B {npc, item id, 1} / 80 B {npc, 8 B typeless slot, 17 × u32} (the answer is EQEmu's 88-byte reply, the name at +10, the cost at +76) / 20 B {npc, slot, charges, cost} |
 | LeadershipExpToggle / PurchaseLeadershipAA | C→Z | 0x74bd / 0x6c55 | 1 B on / off; u32 ability index (0..15 group, 16..31 raid) |
 | UpdateLeadershipAA / LeadershipExpUpdate | Z→C | 0x0026 / 0x2797 | 12 B {ability, new rank, points left} / 28 B {f64 group exp, u32 group points, u32, f64 raid exp, u32 raid points} |
@@ -1160,7 +1180,7 @@ Tried live against EQEmu with two clients (playprobe `--duel`, `--duel-wait`, `-
     - Z→C: 0 a slot's update (230 B: slot, area, shown, item id, icon, quantity, permission, merge, usable, `char[64]` name, donator, who for); 9 acknowledgement (12 B); 4 deposit acknowledgement (16 B, failed at +12). Z→C 2 and 4 carry a u16 slot, u16 area at +12 the window selects (EQEmu: its failed flag); on 4 the held item goes.
     - C→Z, each {u32 action, u32 the banker's spawn id, u32}: 2 promote; 3 view (value 1 unless Shift); 6 withdraw, 7 split, 8 merge (24 B: u16 slot, u16 area, u32 item id, u32 value); 4 deposit the cursor item (16 B); 5 permissions (88 B: slot, area, item id, permission, `char[64]` member).
 
-Duel state (`game::DuelState`) is the player we challenged or accepted, the challenger, and an on flag. The profile's bandolier sets and potion belt are decoded (`PlayerProfile::bandoliers`, `potion_belt`).
+Duel state (`game::DuelState`) is the player we challenged or accepted, the challenger, and an on flag. While the duel is on, the opponent may be attacked (melee, abilities, detrimental spells) whatever the PvP flags and guilds, and a beneficial spell on a player outside the duel is refused (AllowedToAttack reads the on flag and the opponent). Hailstone ends a duel, running or offered, with a zone change: the original keeps its duel state across a zone, but EQEmu ends the duel when the client leaves (Client::~Client), and the old opponent's id names someone else in the new zone. The profile's bandolier sets and potion belt are decoded (`PlayerProfile::bandoliers`, `potion_belt`).
 
 #### Adventures: requests and leaderboard
 
@@ -1322,7 +1342,7 @@ Mail commands go on the chat session as OP_Mail with the mail command text, the 
 | Packet | Dir | Opcode | Layout |
 |---|---|---|---|
 | Mail | C→UCS | 0x02 | ";selectmailbox n", ";getheaders", ";getbody id", ";setmessagestatus NEW\|UNREAD\|READ\|TRASH\|DELETED id …" (EQEmu: R… 3, T… 4, anything else deletes), ";mailto \"<recipients>\" <subject, quoted with a space> <body>"; recipients "<mail prefix>.<server>.<name>" joined with ", " |
-| MailLogin | UCS→C | 0x01 | u8 1, u32 count, u32 0, the mailbox addresses comma-separated |
+| MailLogin | UCS→C | 0x01 | u8 1, u32 count, u32 0, the mailbox addresses comma-separated (Hailstone refuses a count above 128 or a list of another length) |
 | MailboxChange | UCS→C | 0x14 | the mailbox number: 4534, then the headers are fetched |
 | MailHeaderCount | UCS→C | 0x0d | strings: mailbox, a constant, "1", count → 4538 / 4539 / 4540 (4541 failure) |
 | MailHeader | UCS→C | 0x0e | strings: mailbox, constant, row, id, time, status (2 unread, 3 read, 4 trash, 5 deleted, else new), from, subject |
@@ -1330,6 +1350,7 @@ Mail commands go on the chat session as OP_Mail with the mail command text, the 
 | MailNew | UCS→C | 0x10 | strings: mailbox, id, time, status, from, subject → 4547 (another mailbox: 4533) |
 | MailDeliveryStatus | UCS→C | 0x12 | strings: sequence, recipient (failure), subject, "1" sent / "0" failed → 4530 / 4531 |
 
+- A mail packet with more than 64 strings is dropped (Hailstone's limit; the longest stock layout, MailHeader, has 8), so a packet of NULs cannot become one string per byte.
 - Delete in the inbox sends TRASH, in the trash DELETED. Purge sends DELETED for the trash.
 - The composition window's From is the current mailbox's address as MailLogin listed it.
 - The composition window opens and sends only with the membership feature 6.
@@ -1342,7 +1363,7 @@ The in-game store (CMarketplaceWnd). Unit-tested and mock-server tested; not tri
 - Layouts are the original's readers and senders (NMS-Release-Extras' `offsets/Market.h` section 44, HandleWorldMessage's cases).
 - The funding pages (Add Funds, credit cards) used the publisher's web service and are not offered.
 
-The feeds are read as the original's `CUnSerializeBuffer` does, each field bounds-checked on its own, so a short packet leaves the missing fields at their defaults. Catalog strings are NUL-terminated and cut to the node's buffer (name 127, the 64-byte one 63, the rest 1023 characters) while the cursor skips the whole string. The state feed's string is a u32 length and the bytes.
+A catalog counting more than 10,000 entries is refused (Hailstone's limit; [docs/unknowns.md](Known-Gaps)). The feeds are read as the original's `CUnSerializeBuffer` does, each field bounds-checked on its own, so a short packet leaves the missing fields at their defaults. Catalog strings are NUL-terminated and cut to the node's buffer (name 127, the 64-byte one 63, the rest 1023 characters) while the cursor skips the whole string. The state feed's string is a u32 length and the bytes.
 
 | Packet | Dir | Opcode | Layout |
 |---|---|---|---|
@@ -1570,7 +1591,8 @@ OP_CameraEffect (0x127f, zone → client; 8 bytes): u32 duration in ms, f32 inte
 camera effect (`game/camera_shake.h`): a stronger intensity replaces the current one (an equal one too, and only a
 longer duration moves the end), a weaker one or a NaN is ignored. Each frame adds a random offset of up to half the
 intensity each way to the drawn camera's position; the duration runs out, the clock going backwards wipes it, and a
-zone-in resets it (the original's zone-in path @0x4939b0). The player itself never moves.
+zone-in resets it (the original's zone-in path @0x4939b0). The player itself never moves. Hailstone's Screen
+Effects option scales the offset ([docs/dev-ui.md](Developer-UI#accessibility) "Accessibility"; 100 % as the original).
 
 The original adds the offset in the per-frame camera driver @0x796dd0 and hands the shaken position to its render
 camera; when that camera refuses the position (its vtable slot 0x38 returns nonzero) it falls back to the unshaken one.

@@ -21,6 +21,7 @@ managed runner with the same starting context.
 | Start from an issue, resume a branch or review another contributor's work | [Shared workflow](Agent-Workflow) | [Plan](Plan), [to-do list](To-Do) and [known gaps](Known-Gaps) |
 | Trace a symptom to its owning layer | [Codebase map](Agent-Codebase-Map) | [Code overview](Code-Overview) and the linked implementation |
 | Change a packet, command, timer or gameplay rule | [Compatibility contracts](Agent-Compatibility-Contracts) | [Mechanics](Mechanics), [protocol](Protocol-Session) and [worked recipes](Agent-Recipes) |
+| Add, change or review a Lua window, its native draw code or its bridge | [Lua UI performance](Developer-UI#lua-ui-performance) | [UI API](UI-API), [worked recipes](Agent-Recipes) and [validation](Agent-Validation) |
 | Update a window, key binding or persisted option | [Worked recipes](Agent-Recipes) | [Developer UI](Developer-UI), [UI API](UI-API) and [folder layout](Folder-Layout) |
 | Extend the host API, write an add-on or support a server | [Compatibility contracts](Agent-Compatibility-Contracts) | [Plugins and scripts](Plugins-and-Scripts), [add-ons](Add-ons) and [server support](Server-Support) |
 | Fix assets, rendering, audio or platform behavior | [Codebase map](Agent-Codebase-Map) | [Graphics](Graphics), [file formats](Format-WLD) and [validation](Agent-Validation) |
