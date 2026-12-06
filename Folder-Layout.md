@@ -19,8 +19,10 @@ hailstone/
                              neither the server nor ui/loadingbackgrounds/ (below) has any
   fonts/                     shipped: fonts for plugins and scripts that name MacroQuest's (docs/plugins.md "Fonts"):
                              Roboto-Regular.ttf and Roboto-Bold.ttf (Roboto 3.016) and fontawesome-webfont.ttf
-                             (FontAwesome 4.7), each with its SIL Open Font License text; Roboto is also in the UI,
-                             name plate and chat tab font lists; replaced by an update
+                             (FontAwesome 4.7), each with its SIL Open Font License text, and
+                             MaterialIcons-Regular.ttf (Google's Material Icons) with its Apache-2.0 text
+                             (MaterialIcons-Apache-2.0.txt); Roboto is also in the UI, name plate and chat tab font
+                             lists; replaced by an update
   flora/                     shipped: Hailstone's flora rules for zones without flora of their own (docs/graphics.md
                              "Zone flora"): default.txt for every outdoor classic zone, <zone>.txt for one, the
                              shared parts and climate families they include; replaced
@@ -45,7 +47,10 @@ hailstone/
                              screens); a character in the world has its own (below)
   plugins/                   compiled plugins: plugins/<name>.so, or plugins/<name>/ with the binary and its settings;
                              plugins/<name>/ui/<pack>/ holds its Lua windows for each UI pack (docs/plugins.md)
-  scripts/                   MacroQuest Lua scripts; scripts/config/ is mq.configDir (mq.pickle; config/<script>/ for a script without every capability)
+  scripts/                   MacroQuest Lua scripts (docs/plugins.md): lua/ the scripts (lua/<name>.lua, or
+                             lua/<name>/init.lua), the only place they run from; lua_modules/ the modules they share
+                             (require finds them, /lua run does not); config/<script>/ each script's mq.configDir,
+                             made as it starts
   cfg/                       MacroQuest's .cfg command files for every server (AutoExec.cfg, InGame.cfg, zoned.cfg ...;
                              an autoexec/ subfolder first; docs/autoexec.md)
   textures/<pack>/           texture packs; display.texture_folder names one (empty: textures/default/). A pack built
@@ -59,7 +64,8 @@ hailstone/
                              upscalers/example/
   maps/                      the player's in-game maps for every server, maps/<dir>/ a maps directory (below)
   servers/<profile>/         one folder per saved server (core/server_profile.h); servers/.deleted/ the deleted ones
-    server.ini               [Server] name, host, port, username, remember
+    server.ini               [Server] name, host, port, username, remember; index, the server index's id for a server
+                             added from Find servers (docs/server-index.md)
     assets/                  the server's own client files, over the asset folder (downloaded, or added by hand)
     hailstone.cfg            the server's rules for plugins, scripts and assets (downloaded; docs/plugins.md)
     cfg/                     the player's .cfg command files for this server, over <data>/cfg/ (docs/autoexec.md;
@@ -81,7 +87,8 @@ hailstone/
                              log), AddressBook.txt, IgnoreList.txt, GuildNotes.txt, chat.ini, options.ini,
                              scripts.ini (the Lua scripts started for this character: the Scripts window's Autorun);
                              chat_history.txt (the chat windows' last lines, each its last 1000, put back at the
-                             next entry into the world);
+                             next entry into the world; the new lines are appended every 10 seconds in the world,
+                             and the file is written whole, its last 32000 lines, at a camp or the end);
                              hailstone.ini, the client's settings for this character ("A character's settings" below);
                              cfg/, the character's .cfg command files, over the server's and the global ones
                              (docs/autoexec.md);
@@ -118,7 +125,9 @@ hailstone/
                              its source, version, accepted capabilities, key and files) and its copy
                              installed.bak.txt, its downloads, an
                              install's journal and the add-on index (index.txt); the add-ons themselves go in
-                             scripts/<name>/ and plugins/<name>/
+                             scripts/lua/<name>/ and plugins/<name>/
+  server-index.txt           the server index Find servers lists (docs/server-index.md), as last fetched;
+                             server-index-checked.txt, when it was last checked
   update/                    the updater's downloads, the installed components' file lists, the files the last
                              update replaced (until the new version has started) and its journal (docs/updater.md);
                              feed-seen.txt, the newest release each update feed showed (docs/updater.md "A feed
@@ -129,7 +138,8 @@ hailstone/
                              navigation meshes (docs/navigation.md), cache/terrain/<server>/<zone>.bin the land's
                              worn terrain round a zone (docs/graphics.md "Horizon hills"; the viewer's under
                              cache/terrain/viewer/), cache/box/<server>/ a running box set's status and command files
-                             ("Box sets" below). Up to 0.7 the neighbour zones, the world atlas and the distant
+                             ("Box sets" below), cache/asset_folder_hashes.txt the asset folder's file hashes for every
+                             server ("Server files" below). Up to 0.7 the neighbour zones, the world atlas and the distant
                              copies kept cache/horizon/, cache/atlas/ and cache/proxies/ here; nothing reads them
                              now, and they are not removed (delete them by hand, or the whole cache/)
     assets/v1/pfs/           the shared asset cache, when on ("Shared archive memory" below)
@@ -191,6 +201,28 @@ character's settings take over (`app/config_save_debounce.h`).
 Names from a server (a world's or character's name, kept as a `char:<name>@<world>` key in `server.ini`) cannot add
 lines (`core/ini_file.h`): in a key, a line break or `=` becomes `_` (also a leading `;`, `#` or `[`); in a section
 name, a line break or `]` does. The saved list is compared in that form.
+
+A `char:<name>@<world>` key's value is the character's level and classes (`12 WAR`). A character typed in on the box
+set screen's New account, not yet seen at character select, is `0` with no classes (`SavedCharacter::unchecked`). The
+account's next character select replaces that world's characters with the server's list, so a real one gets its level
+and classes and a mistyped one goes.
+
+### Writing files
+
+The client writes its files on one thread of their own (`core/file_writer.h`), never on the frame: the settings
+(`hailstone.ini`, the UI's ini files, the Lua UI's settings, `hotbuttons.ini`), the character's lists (the bank
+snapshot, kept items, notes, address books, map layers and zone links), the box status files and the logs (`/log`,
+the barter log, the chat history). A file is saved whole through a new file renamed over the old one, and not at
+all when it already holds that text; a save that fails is tried again a few times. Appended lines go out in a batch
+at most once a second. The listings of the Lua UI's folders, the Scripts window's and the dev plugin list's, each
+plugin's UI folder and the box status reads run every second or so on a second, reader thread, so a slow disk or
+network folder under a scan never holds up a save or the frame's wait for one; the frame loads only the files that
+changed. A read of a file with a save on its way takes the queued text, or waits for the save when the text is not
+known yet (lines still to append, a job of its own). Only an editor's explicit save and the exit wait for the
+thread, and a save waits only for its own file's jobs (and those handed over before them), not for later ones or
+other files' lines; the saves made while playing (hot buttons and their sets, chat filters and colours, autosplit,
+the account notes at character select) are handed over and a failure is logged and tried again. `/debug_hudstats`
+shows the threads' counts and any save still made on the frame's thread.
 
 ### Shared archive memory
 
@@ -254,6 +286,8 @@ Some keys stay in `hailstone.ini` whoever plays (`Config::is_shared_key`):
   jump when a character enters). A box set's other windows (`--box-child`) are the exception: they keep these per
   character (below);
 - the computer's graphics tier: `display.gpu_tier`;
+- the HUD refresh rate: `ui.refresh_fps`, applied immediately in Options ([docs/dev-ui.md](Developer-UI#ui-refresh-rate) "UI refresh rate"), and
+  `ui.skip_unchanged_refreshes`;
 - the player's accessibility options: `accessibility.*` (colour vision, con labels, minimum text size, screen effects;
   [docs/dev-ui.md](Developer-UI#accessibility) "Accessibility");
 - what is taken only at start: `display.msaa`, `display.upscaler`, `ui.name`, `ui.scale`, `ui.cpp_windows`,
@@ -300,7 +334,7 @@ spaces, hyphens or underscores and match without regard to case.
 
 #### Modern Hotbar Manager
 
-Open **Hotbar Manager** in the Modern EQ menu or a hotbar's frame menu. Drag its title bar to move the manager.
+Open **Hotbar Manager** from **EQ → UI Managers** in Modern or from a hotbar's frame menu. Drag its title bar to move the manager.
 The manager remembers its position per character. Selecting a visible bar in the sidebar outlines and labels
 it on the HUD. The preview explains why a selected bar is hidden, and **Visibility settings** takes you to its rules.
 **Place bars** gives each enabled bar and the selected bar a handle, including bars hidden by a condition.
@@ -332,6 +366,15 @@ the bar's rows, columns and order, and its combat, pet, and target buttons let y
 modifier or leave the state to return to the latest manually selected page. A Shift, Ctrl or Alt page applies to a
 key press only when that chord (Shift+1, say) is itself bound to the slot. Reducing the visible button count
 preserves the actions and keys of every slot.
+
+**Discipline Window** and **Actions** have their own entries and live sample previews. Choose a per-window
+palette or inherit the Modern palette, adjust opacity and tile spacing and height, or lock its position.
+Discipline Window (formerly Combat Abilities) keeps all eight slots, with Auto and fixed grids. Its
+**Show cooldown overlay** and **Show cooldown timers** switches independently control slot shading and
+countdowns. The active discipline still shows its remaining time. Actions keeps its Main, Abilities,
+Combat and Socials tabs. Adjust its minimum button width to change how the grid fits, and switch preview
+tabs to inspect each layout. **Reset window** stages the window's default appearance and layout, including
+its position and size. Assigned abilities, skills and socials stay in their slots.
 
 The paging rules are a Hailstone extension: RoF2 bars change page only by hand. They are saved per character in the
 bar's UI.ini section (`HotbarStartPage`, `HotbarShiftPage`, `HotbarCtrlPage`, `HotbarAltPage`, `HotbarCombatPage`,
@@ -547,7 +590,7 @@ So a hostile server's `../` or absolute name cannot reach files outside these fo
 
 The login screen lists the saved servers (`core/server_profile.h`, `src/ui/dev_screens.h`), with the last one used
 (`login.profile`) picked; New, Save and Delete edit the list (the Modern pack's Servers card, the Gamepad pack's
-Server settings).
+Server settings). Find servers adds one from Hailstone's list of servers ([docs/server-index.md](Find-Servers)).
 
 - A server has a name, an address and port, and its accounts when "Remember me" is ticked. A password is never in a
   file: with "Save my password" it goes to the system keyring.
@@ -574,6 +617,25 @@ needed.
 At a login's first zone-in the client asks the zone for the list (path, size, SHA-256) and, before asking for spawns
 (`OP_ReqClientSpawn`), downloads what `servers/<profile>/` lacks (`net/server_files.h`). The loading screen shows
 **Downloading server files** with progress and speed.
+
+A file of `assets/` that the asset folder already has, the same size and SHA-256, is not downloaded:
+
+- The asset folder's file of the name is hashed when its size matches, on the file thread. The file it would replace
+  is compared: the asset folder's, or the classic folder's where that one comes first.
+- Its hash is kept in `cache/asset_folder_hashes.txt` (path, size, modification time), shared by every server, so a
+  file is hashed once whichever server lists it, and one that differs from a server's is not hashed again at each
+  login.
+- A match is recorded in `servers/<profile>/asset_folder_files.txt` (hash, size, the file's modification time, its
+  place, and the asset folder's file) and is read from the asset folder as the server's file
+  (`GameDir::set_overlay_links`). It counts as the server's everywhere the client asks (`GameDir::from_overlay`:
+  revamped zones, the EQ menu, the files a live folder must match, maps, `[assets] player = off`).
+- A copy of it in `servers/<profile>/assets/` is deleted, since GameDir would read it first: one added by hand, and
+  one an earlier download left, whose space comes back.
+- At the next login a file whose size and modification time are unchanged is not hashed again. One that changed (the
+  asset folder was patched, or another folder picked) is no longer read as the server's, and is hashed again or
+  downloaded.
+- Not for the loading screen's pictures (`loadingbackgrounds/`), which are read from `servers/<profile>/assets/`
+  itself.
 
 1. The files come into `.download/` in pieces (32 KB, 32 asked ahead), each checked against its hash.
 2. Only when all have come are they moved into place, and files the server no longer lists are deleted.
@@ -612,7 +674,10 @@ How much it may write is bounded too, since a size in the list is the server's w
 These are Hailstone's bounds (`ServerFileSync::Limits`), far above the largest server measured (below).
 
 Files the player added by hand stay unless the server lists the same name; one that matches the server's hash is kept.
-Hashing such files runs 16 MB a frame, so the loading screen keeps drawing (**Checking the server's files**).
+`server_files.txt` records each file with its modification time: one whose time changed (edited by hand) is hashed
+again, and downloaded again when it no longer matches. A record from an older client, without times, is taken as it is
+once. Files are hashed on the file thread (`core/file_writer.h`), never on the frame. The loading screen shows
+**Checking server files** with the MB hashed.
 
 #### On a live asset folder
 
@@ -667,7 +732,7 @@ out of the list.
 
 A server keeps any number of box sets in `servers/<profile>/boxsets.ini` (`core/box_sets.h`): `[Boxsets] last=` the
 set the screen shows, and a `[Set:<name>]` section per set with `pacing` (`ready` or `delay`), `delay` (seconds, at most
-600), `max_loading` (1 to 64), `launcher`, `arrange`, `background_fps` (0 the window's own setting, -1 paused) and
+600), `max_loading` (1 to 64), `launcher`, `background_fps` (0 the window's own setting, -1 paused) and
 `relaunch`, then `entryN=account|world|character|tag|flags` in order (`flags` holds `off` and `min`). A set has at
 most 512 entries. No password is ever in the file or in an export: each account's password stays in the system
 keyring. Until the file is first written, the accounts ticked for the old single box set (each account's `box` in `server.ini`) show
@@ -676,9 +741,15 @@ as one set called "Box set".
 While a set plays, the window that started it and each window it started talk through files in
 `cache/box/<server>/`:
 
-- `<account>.status`: `[Box] state, character, note, beat`, written by the started window when its state changes and
-  every 5 seconds (`core/box_status.h`). A status older than 20 seconds counts as gone.
+- `<account>.lock`: held by the window that plays the account for as long as it runs (an exclusive lock, which the
+  system lets go when the process ends, a crash included, as the actor mesh's presence does). A status whose lock no
+  process holds counts as gone; a hung window still holds it and counts as running.
+- `<account>.status`: `[Box] state, character, note, beat`, written by the started window when its state changes, and
+  only then (`core/box_status.h`). The starting window writes its own too while it plays a character of the set, so
+  another window's Box Set counts that character as online.
 - `<account>.cmd`: `focus` or `quit` from the starting window, read and removed once.
+
+The windows write these files on the file thread and read them on its reader thread (`core/file_writer.h`), not on the frame.
 
 A copy of a character's settings (the Box set's Copy settings) backs up every file it replaces or adds first, under
 `servers/<profile>/copy-backups/<date>-<time>/`, with a `manifest.txt` naming the characters written and their files.
@@ -692,6 +763,13 @@ Undo puts the last copy's files back and removes the ones it added. The parts an
 | Options | `options.ini` |
 | Client settings and keys | the character's `hailstone.ini` |
 | Lua scripts' autorun | `scripts.ini` |
+| Window and frame rate | only `window.*`, `display.window_mode`, `display.resolution`, `display.max_fps` and `display.background_fps` of the character's `hailstone.ini`, set in the target's own file (nothing more with Client settings and keys) |
+
+Window and frame rate merges keys rather than replacing a file: the target's other settings and keys stay. A target
+that has no `hailstone.ini` yet (a character that has never logged in) gets one that starts with `hailstone.ini`'s
+keys that are not shared, as its first login would, then the copied keys. The window's place is copied too, so the
+target's window opens where the source's does until it is moved. `window.*`, the mode and the resolution are read from
+a character's file only in a box set's windows.
 
 #### Deleting a server
 
@@ -717,7 +795,7 @@ files are in `servers/<profile>/characters/<world>/<name>/` (`core/character_fil
 
 | File | What |
 |---|---|
-| `UI.ini` | window places and the chat windows |
+| `UI.ini` | window places, chat windows, and the class color palette shared by the interface packs |
 | `hailstone-windows.ini` | Hailstone: Dear ImGui's own window places, sizes and tables while the character is in the world: the plugins' and scripts' windows (E3's under HSMono). A character's first entry starts from the shared file's places; the shared file is used again at character select. Each box window's character keeps its own |
 | `hotbuttons.ini` | the original's character ini (`<name>_<server>.ini`): hot buttons and socials, and the blocked buff lists (see below) |
 | `BZR.ini` | trader prices |
@@ -750,6 +828,14 @@ selection and lets you clear a setting or an entire file.
 | `BZR_<name>_<server>.ini` and `userdata/BART_<name>_<server>.ini` | `BZR.ini` and `BART.ini` for trader prices and barter settings |
 | `userdata/HB_<n>_<name>_<server>.ini` | `HB_<n>.ini` for saved hotbar sets |
 | `eqclient.ini` | `chat.ini`, `options.ini`, and the character's `hailstone.ini` for supported filters, colors, game, display, audio and mouse preferences, and key bindings |
+
+Trader prices from `[ItemToSell]` refresh for the active character as soon as they are imported or restored, including
+when an add-on has prepared and hidden the stock Trader window. Finish starting or end an active Trader session before
+replacing those prices.
+Add-ons can set an individual copy's price in `[ItemInstanceToSell]` in the character's `BZR.ini`. The key
+identifies the item and its server serial. Clearing one copy saves a zero for it. Stock `[ItemToSell]` imports
+update the default price for copies without a specific override. Setting a group price in the stock Trader
+window replaces the overrides of matching copies currently in the satchels.
 
 Character and layout INIs also supply their relevant game options. Original values without a Hailstone mapping,
 including legacy interface defaults, are retained in `imported-settings/` or in the corresponding character INI.
@@ -802,7 +888,7 @@ macOS workflow's artifact ([docs/updater.md](Updater#making-a-release) "Making a
 ## The first start
 
 Every start makes the data folder and these folders when missing (`platform::create_data_dirs()`): `ui/settings/`,
-`plugins/`, `scripts/config/`, `textures/default/`, `maps/`, `servers/`, `logs/`, `screenshots/`, `bug-reports/` and
+`plugins/`, `scripts/config/`, `scripts/lua/`, `scripts/lua_modules/`, `textures/default/`, `maps/`, `servers/`, `logs/`, `screenshots/`, `bug-reports/` and
 `cache/`, so the player can see where plugins, scripts, texture packs and maps go.
 
 Existing ones are left alone; one that cannot be made is logged and the start goes on. Each writer also makes its own

@@ -758,6 +758,18 @@ activity id, not packet order) has a type other than 0/-1 and a nonempty zone li
 " or ". It ignores the preview flag and is not a reward line. Checked: `CTaskSelectWnd_ShowTaskDescription`
 (@0x76b310), `TaskElement_FormatTargetNames` (@0x480780). Static tracing only; not tested live.
 
+## Socketed augments
+
+Inspect a worn or carried item, then right-click the socketed augment’s icon or name. In Gamepad, focus its row
+and press A. With an empty cursor, **Remove** returns the augment to the cursor. If the augment requires a
+distiller, have the matching Augmentation Distiller or a Perfected Augmentation Distiller in your possessions
+and confirm its use. An augment that requires no distiller can be removed directly. **Destroy** permanently clears
+the socket after confirmation and consumes no distiller. The item stays in your inventory. With an item on the
+cursor the menu offers **Swap** in place of **Remove**.
+
+The client checks the installed augment again before sending a confirmed removal or destruction. The server
+applies the action to the inventory slot and socket, then refreshes the item.
+
 ## Item moves and coin
 
 `game/item_moves.*`; vectors in `tests/item_moves_vectors_test.cpp`.
@@ -864,7 +876,9 @@ On the merchant's Parcels page (0x698290, `GameConnection::parcel_coin_button`) 
 0x6909a0) and the merchant's item and row are cleared (0x6f2120); any later SelectSlot clears the outline. The
 original puts the answer on the cursor for its SendMoneyWnd. Hailstone (a deliberate difference: no SendMoneyWnd)
 makes it the money picked for sending (`set_parcel_money`, `hs.Parcels()`' sixth value); the coin stays in the
-inventory until Send money (inventory -> trade, then OP_ShopSendParcel), so none is lost or counted twice.
+inventory until Send money (inventory -> trade, then OP_ShopSendParcel). The purse drops as each coin move is
+queued, just as for a bank or trade move. The parcel reply ends the wait, and a refund from the server replaces the
+purse with the returned balance.
 
 ## Marketplace: the shelf after an open
 
@@ -959,9 +973,36 @@ hides the book unless it was open before, mode 2 goes on, else the cast window r
 - Hailstone: hovering a memorized gem shows a countdown ("Recast in") while its recast overlay is active. Both
   shipped packs and the C++ spell bar read it from the same display timer as the overlay (`hs.UI.spells.GemInfo`'s
   `left` field, in milliseconds), so the global recovery alone shows none.
-- Hailstone: **Show extended spell data** (per character, on by default) adds recovery and recast times, range, area
+- Hailstone: **Spell Slot Details** (`show_extended_spell_data`, the QoL tab; per character, on by default) adds recovery and recast times, range, area
   range, each effect slot (MacroQuest's ParseSpellEffect text) and the landing and wear-off messages to Spell Info and
-  the books' details. CSpellDisplayWnd::SetSpell shows none of them.
+  the books' details. CSpellDisplayWnd::SetSpell shows none of them. With it, a detrimental spell also shows its
+  resist type and adjustment (MacroQuest's names), and an instant one with mana its damage per mana: the losses of
+  its HP slots (SPA 0) at the reader's level by MacroQuest's CalcValue, over the mana, "(per target)" for an area
+  spell, with no focus, critical or resist in it; a spell with a duration shows none.
+- Hailstone: the same switch, in the item window: the effect slots of each item and augment spell, under its
+  authored description or in its place (off, the authored text alone, as the original), a proc's rate modifier ("Proc Rate: +50%", the proc block's last
+  dword, signed) and required level ("Proc Required Level: 60", the effect's level2, EQEmu's ProcLevel2 and
+  MacroQuest's RequiredLevel; red while the player is below it), and a weapon's delay over its damage
+  ("Delay/Damage Ratio: 1.50"). A server's `[qol] spell_slot_details = off` turns all of it off.
+- Hailstone (QoL: Buff Slot Details, `qol_buff_slot_details`, on by default; `[qol] buff_slot_details`): a buff or
+  song's tooltip in the modern pack lists the spell's effect slots, coloured as above, with the values at the
+  player's level (the caster's level is not known for another's buff, as in Spell Info).
+- Hailstone: both windows colour these lines (game/spell_slot_colors.h; the original has no such colours). By default:
+  labels ("Slot 1:", "Range:", "Proc Rate:") in soft teal `#6FC8C8`, each number in a slot line in gold
+  `#E6C86E`, the duration in soft green `#8FD18F` and the landing and wear-off messages in pale yellow `#EDE3A6`.
+  Values beside a label stay white; an unmet proc level stays red. The original's own lines get the teal label too:
+  in Spell Info "Level:", "Skill:", "Mana:", "Cast:" and "Spell Effect:"; in the item window "Effect:", "Recast
+  Time:", "Recast Type:", "Focus Effect:", "Spell Effect:", "Level for effect:", "Bane:" and the skill mod (a label
+  of up to 32 plain characters before its colon), and Spell Info's duration takes the duration colour. The text after
+  a label has its own colour on some lines: a spell's description after "Spell Effect:" soft wheat `#E8D9B5`, an
+  item's recast time and type and Spell Info's Recast light lime `#B8E07A`, the effect after "Effect:" and "Focus
+  Effect:" periwinkle `#8AA3FF`, and the words of an effect slot line pale aqua `#BFE6DC` (its numbers nested in
+  gold). Those lines of
+  the original's are coloured with Spell Slot Details off too; the extra lines come and go with it. Each colour can be
+  changed in Options > QoL (`qol_color_label`, `_number`, `_duration`, `_message`, `_description`, `_recast`, `_effect`,
+  `_slot_text`, 0xRRGGBB;
+  hailstone.ini `qol.color_*` as RRGGBB, written only when not the default; -1 or Default Colors restores it). The
+  older C++ item window shows plain text.
 
 A gem click that cannot cast while a bard song plays stops the song (ClearBardTwist, StopCurrentSpellCast(0): "Your
 song ends.") instead of "You haven't recovered yet..."; the next click casts. Songs stay cast after landing (EQEmu's
@@ -1129,6 +1170,31 @@ walking away closes silently, being teleported away usually shows the line. Both
 
 Hiding the trade or Give window cancels the trade it shows (CTradeWnd::AboutToHide); hiding the other leaves it alone.
 
+#### Trade answers nobody asked for (Hailstone)
+
+Stock EQEmu starts a trade on both sides whenever a player answers a trade request (Handle_OP_TradeRequestAck), even
+when the requester never asked them or is trading with someone else. The restart keeps what is in the requester's
+trade slots for the new partner and drops the coin offered, so a late or forged answer could send the items to a
+player other than the one in the trade window. Hailstone departs from the original here (`GameConnection::handle_commerce`):
+
+- While its own request waits for an answer, a request from someone else is refused as busy (TradeBusy reason 1, 1447).
+  The original's IsOkToTransact does not count a waiting request.
+- Only the answer to its own waiting request opens a trade. Any other answer gets OP_CancelTrade {sender, me}, so the
+  server returns the trade slots' items; when busy, the sender also gets the original's busy tell and 1447 is said. An
+  open trade window closes with it, since the server no longer holds that trade. A request of ours to someone else
+  keeps waiting. The original takes any answer while IsOkToTransact holds.
+
+What the client cannot mend:
+
+- Coin already in the trade when such an answer arrives is lost on the server.
+- The player whose window closed this way is not told by the server; their side of the trade stays open until they
+  cancel it, and their own items come back then.
+- The partner's ready flag (OP_TradeAcceptClick) cannot be checked: EQEmu forwards the sender's packet, which carries
+  the receiver's own id.
+- If two answers reach the server in the opposite order to the client, the trade may still end up with the other one.
+
+The real fix is on the server: Handle_OP_TradeRequestAck should refuse to start a trade the requester did not ask for.
+
 #### Late replies, the bank and sessions
 
 A late open reply cannot show a window out of reach: the tribute master's (CTributeMasterWnd::AboutToShow @0x7878b0)
@@ -1195,6 +1261,33 @@ Nothing goes to the server, so stock EQEmu needs nothing. Checks run again at co
 
 Marking an offered item Keep ends the active trader or buyer session; an unpriced satchel item does not.
 `hs.SetItemsKept` validates a batch, then saves it and bumps the Keep revision once.
+
+## Bazaar Trader price updates
+
+Begin Trader reports a blocked start in game chat as well as the stock Trader window, so the reason is
+visible when an add-on invokes it with the stock window hidden. A start stays pending only after the
+request has been queued to the zone server. The server still decides whether the listings can go live.
+
+Hailstone: if a decorative surface wins the normal movement floor sweep, Begin Trader can also find a
+visible Trader switch's solid geometry at the grounded player's exact horizontal position. The probe
+reaches 0.125 units below the feet and checks only the two Trader switch types. It leaves the movement
+contact unchanged.
+
+Hailstone: the exact Trader list selection saves prices by serial. Begin Trader sends each priced copy with
+its saved amount. On stock EQEmu, adding a missing serial during Trader mode can list all satchel copies of
+its item ID at one price. Repricing an active item can also group copies, and a removal can withdraw the whole
+item ID. Exact live listing actions require a unique item ID among the Trader’s Satchels and known active
+listings. The client asks for Trader List when it refuses a grouped exact action and after an exact Add reply.
+End Trader to change prices by copy, then start it again. Legacy selection and its grouped actions still work.
+
+Hailstone: RoF2 applies a Trader price reply to the selected slot. The client sends one live price update at a
+time and applies the serial-less reply to the submitted copy, even if the selection changes. After five seconds
+without a response, it requests a complete Trader List on the same reliable, ordered zone stream. The earlier
+List replies are accounted for separately. A late price reply still belongs to the original update. A complete
+reply to the recovery List also retires that update and refreshes the active listings before queued updates
+continue. If neither confirmation arrives, the queue stays paused until Trader ends or the session changes.
+This includes servers that omit a List reply when there are no active listings.
+When Trader ends, the inactive list returns to the saved prices for the next start.
 
 ## The bank as last seen
 
@@ -1408,6 +1501,10 @@ common item is the key with adjusted Pick Lock (35); any other cursor item is th
 In the original a trader opens its shop, a buyer its barter window, and any other player is inspected with
 /toggleinspect on. Checked: CEverQuest::RightClickedOnPlayer @0x536d80.
 
+`/toggleinspect on` or `off` saves the character's choice in `options.ini` under `[Defaults] InspectOthers`.
+The asset folder's `eqclient.ini` supplies the choice until the character sets it. Hailstone defaults to on when
+neither file sets it. Automatic inspection applies when a right-click bypasses the player menu.
+
 A deliberate difference (`game::opens_player_menu`, `app::player_menu_rows`): right-clicking another player who is
 not a trader or buyer targets them and opens a menu: their name, Send Tell, Invite to Group, Invite to Raid, Trade and
 Inspect. Each row runs its command's path (`/invite`, `/raidinvite`, the trade request, `/inspect` regardless of
@@ -1576,7 +1673,17 @@ Tests: `tests/hover_respawn_test.cpp`, `tests/player_placement_test.cpp`; protoc
   including those from an expedition or shared task, and leaving a raid also work. These actions send through the
   current zone until logout and leave the countdown running. On servers that offer exact group and pet vitals,
   their snapshots stay available and refresh through the countdown.
-- At the end the position history goes (when not riding), then OP_Logout.
+- During the countdown the spell book can open, swap, scribe, memorize and forget spells, and load spell sets.
+  Buff controls and personal and guild tribute remain usable, including benefit changes and donations at an already
+  open tribute master. The normal zone frames also keep running. Inventory, open service windows, pet commands,
+  visible Find routes, and the journal and social windows still apply their usual posture, range, and permission checks.
+- The original camp timer is checked by `IsOkToTransact` (@0x51c970), `LootCorpse` (@0x536720), and the
+  poison routines (@0x5202d0, @0x45e185). A new trade, the NPC service right-click path, the Trader window's
+  opening check, an incoming shroudkeeper selection window, and a non-item spell cast still use the transaction
+  rule. A refused shroudkeeper selection window is also cancelled with the server (OP_ShroudSelectCancel, as
+  the 0x2ec3 handler does). An already-open trade can be completed or cancelled.
+- At the end the position history goes (when not riding), then OP_Logout. The client stops new zone actions when
+  logout starts. An unfinished spell memorize does not delay logout.
 - A zone change ends a camp silently. Checked: EnterZone -> ResetClientStateForZone(1) @0x5319f0 clears 0xddf8a0 and
   0xdd2664.
 - The window's close button in game is a /camp desktop (HandleWindowCloseRequest).
@@ -2003,6 +2110,13 @@ row in the gamepad pack).
   picker still move members.
 - With Context Menus off, both packs show the direct member buttons.
 
+#### Assist shortcuts
+
+`/assist group` requests the group main assist's target. `/assist raid` requests the nearest available raid main
+assist target by horizontal Manhattan distance, with raid slot order breaking ties. Both use the target IDs already
+sent by the server and select after the server confirms the request. They use the usual `/assist on` or `/assist off`
+attack setting. A cached target whose spawn is absent is skipped, so it cannot hide another assist's available target.
+
 #### Raid marks
 
 `/rmarknpc 1`, `/rmarknpc 2`, `/rmarknpc 3` or leadership hotkeys; marking the same target again sends the same
@@ -2208,6 +2322,23 @@ Previews never enter the inventory and no success is reported locally: the serve
 A refusal changes nothing (EQEmu prints "Transfer Failed"). RoF2 clears both selections after sending (`0x6b00b0`).
 Zoning or disconnecting closes the window.
 
+#### Real estate items
+
+Use the Items window to filter the current housing inventory, see storage capacity, locate a placed item, or place a
+stored one. To store a held item, choose Closet, Shed, or Crate. Stacks ask for a quantity, and the reply updates the
+cursor. Named item actions come from the server menu and the installed game's text for that item. A house swap asks
+for confirmation and checks that both houses are still eligible before sending.
+
+Cursor mode aims at the surface under the mouse. Collision mode moves along the ground or ceiling and sweeps against
+solid geometry. Wall mode faces the preview against the wall. Free mode moves independently of that geometry and
+uses the wheel for height. Alt and vertical motion resize supported items. Ctrl and mouse motion or the wheel rotate
+the item. Ctrl+Alt and vertical motion change height in free mode. Shift slows relative movement and adjustments.
+The preview and its status show whether the current position passes the area, surface, and player-overlap checks.
+
+`/outputfile realestate` lists the character's loaded plots and packed estates. `/outputfile guildhall` lists the
+current guild plot and its descendants when the player can edit that plot's items. Both use the housing state the
+server has sent in this session.
+
 #### Real estate: transferring a plot
 
 The packets and the original's checks are in [docs/protocol/rof2-packets.md](Protocol-RoF2-Packets) "Real estate". The Transfer button (the
@@ -2220,6 +2351,9 @@ behaviour worth keeping.
 
 #### Other rules
 
+- Item windows draw the instance's ornament icon when it is set and the ornament is enabled
+  (`game::item_icon`, RoF2's ItemBase::GetImageNum @0x7b2fb0). Otherwise they draw the base item icon.
+  An ornament icon can be present independently of the model or an augment in the appearance socket.
 - Stats-disabled flags (`game::update_stats_disabled`): from the UseItem (0x13) and Ornament (0x15) game features and
   OP_SendMembership, on worn items before the stat sums and on a shown item. A disabled child adds nothing unless its
   owner is disabled too. EQEmu sends UseItem -1 and Ornament 1, so nothing is disabled there.
@@ -2355,7 +2489,8 @@ Eligible targets are still ordered by distance within the 500-unit range.
   stand, to a point at the spawn's middle, its eyes or its lower body; one clear point is enough. Without the zone's
   collision every NPC counts as seen. Change from the original: the original tests from the player's eye point
   (0x5c5860 through CDisplay 0x490f60); Hailstone tests from the camera that drew the scene (the eyes when no scene
-  has been drawn), so it offers what is visible on screen. In a third-person view it can pick an NPC the camera sees
+  has been drawn), so it offers what is visible on screen. The isometric view skips each sight hit that its cutaway
+  hides, using the same half-cut threshold as mouse picking. In a third-person view it can pick an NPC the camera sees
   but the character does not, and the server may then refuse spells for line of sight. Hailstone option **Tab Target Through Walls
   and Doors** (`tab_target_through_walls`, Options > Display; Gamepad Options > Interface "Target through walls and
   doors") turns the test off. It is stored as hailstone.ini `target.line_of_sight` (true, the test on, by default),
@@ -2611,16 +2746,17 @@ StepClock time + 1, bridged to the missile's 32-bit clock. Not checked against r
 
 ### Spell hit modes
 
-Hailstone extends the melee Hit Modes menu with **Direct Spell Damage**, **Damage Over Time**, **Healing** and
+Hailstone extends the hit modes with **Direct Spell Damage**, **Damage Over Time**, **Healing** and
 **Healing Over Time**, each with:
 
 - **Normal** (the default): the original sentence;
 - **Abbreviated**: a concise amount, effect kind and available actor/spell names;
 - **Number Only**: the amount.
 
-The modern chat's right-click menu offers **Hit Modes** beside **Filters**; the gamepad has them in Options >
-Interface. **ALL** changes melee and spell categories together. Settings are per character in UI.ini's
-`[ChatManager] SpellHitMode0..3`; the original `HitMode0..7` keep their meaning.
+In Modern, open **Chat Window Manager → Chat-wide settings → Individual hit modes…**. **All hit reports**
+changes melee and spell categories together. Gamepad has these controls under **Options → Interface**. The
+character's UI.ini stores spell modes under `[ChatManager] SpellHitMode0..3` and retains the original
+`HitMode0..7` for melee modes.
 
 A deliberate display addition: no spell rules, filters or colours change. Checked: the original's six melee report
 helpers (`0x4f7d70..0x4f8270`) select the display by modes 0/1/2 while `OutputTextToLog` gets the full input; the

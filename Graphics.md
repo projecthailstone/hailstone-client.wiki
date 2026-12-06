@@ -188,6 +188,16 @@ Below 100 % `begin_overlay` runs AMD FidelityFX FSR 1 (`third_party/fsr1`, MIT; 
 The UI is drawn after, at window size. Textures keep their LOD bias (none yet). With `display.upscaler = taa` the
 temporal upscaler replaces FSR 1 (Temporal upscaling, below).
 
+### Device loss
+
+A lost GPU device (a Windows TDR, a Linux GPU recovery, a driver crash or update) does not end the game. The frame
+that finds it is skipped; at the top of the next frame everything holding the device's objects is torn down,
+`VkContext` is made again in place (tried for up to 10 seconds while the driver restarts), the renderers are made
+again and the zone is loaded again behind the loading screen. The connection, the game and the UI's windows carry
+on. A second loss within 30 seconds turns frame generation and the temporal and external upscalers off for the
+session; a third ends the client with the error box. `/debug_gpulost` simulates a loss. Details, and what new GPU code
+must do to take part: [Device loss recovery](Research-Device-Loss).
+
 ### Worker threads
 
 The frame hands some loops to a worker pool (`core/worker_pool.h`): one fewer than the hardware threads, at most 6
@@ -360,9 +370,10 @@ history drops. The post pass reads its output at view size. `display.sharpness` 
 `upscalers/<name>/` ([docs/addons.md](Add-ons#upscalers) "Upscalers"), runs that add-on's temporal upscaler in FSR 3.1's place
 (`render::Upscaler::External`).
 
-This brings in upscalers the client cannot ship. Intel XeSS and AMD FSR 4 are closed binaries, so each is an add-on in
-its own repository, built against `sdk/hailstone_upscaler.h` (MIT; [docs/plugins.md](Plugins-and-Scripts#upscaler-providers) "Upscaler providers" has the
-interface) and NOTICE.md's add-on exception. The client never names, links or ships any of them.
+This brings in upscalers the client cannot ship. Intel XeSS and AMD FSR 4 run on vendor binaries or on code under
+other licences, so each is an add-on in its own repository, built against `sdk/hailstone_upscaler.h` (MIT;
+[docs/plugins.md](Plugins-and-Scripts#upscaler-providers) "Upscaler providers" has the interface) and NOTICE.md's add-on exception. The client never names, links
+or ships any of them.
 
 - **Loading** (`render/upscaler_provider.*`): at start, before the Vulkan instance, from a copy of its folder in
   `cache/upscalers/<name>-<key>/`, so the add-on manager can replace the folder while the copy is loaded. No server
@@ -785,7 +796,7 @@ OP_Action, so an item, weapon or augment proc looks like a cast. Stock EQEmu sen
 - A bard song's pulses get no cast stage.
 - The source plays the spell's casting animation, or without one the heal or nuke cast ([docs/mechanics.md](Mechanics), option
   `cast_animation_fallback`).
-- In the modern lighting the proc's bolt or comet leaves at the landing.
+- In the modern lighting a proc with an M2 missile look throws its projectile at the landing.
 
 Checked: `EQPlayer::TriggerSpellEffect`.
 
@@ -996,14 +1007,16 @@ way to check a rules change over every zone. `--masks DIR` writes each texture w
 
 ## Spell bolts and comets
 
-In the modern lighting a damaging spell is thrown, not just played on the target (`game/spell_projectiles.h`,
-`render/spell_fx_renderer.h`, `app/spell_bolts.h`). Which spells, by the spell file: detrimental, instant direct
-damage (a current-HP effect below zero, no duration).
+In the modern lighting a bolt spell the server throws is drawn as a **bolt** of its element, in place of its missile's
+model (`game/spell_projectiles.h`, `render/spell_fx_renderer.h`, `app/spell_bolts.h`). Which spells, by the spell
+file: detrimental, instant direct damage (a current-HP effect below zero, no duration) of target type 1, the
+magician's bolt line, which the server flies as a missile (Mob::TrySpellProjectile).
 
-- On one target (target types 1, 5, 9, 10, 11) it is a **bolt** from the caster's hands, or a **comet** that falls
-  on the target out of the sky when its name says so (comet, meteor, star, hail...).
-- On an area round a target (type 8) it is a **rain**: a comet on each target it hits, and two more round it.
-- Heals, buffs, damage over time, lifetaps and point-blank areas have none.
+Other instant damage has no projectile, as in the original, unless an M2 texture pack gives the spell a missile look
+([m2-models.md](M2-Models#spell-effects) "Spell effects", the missile stage). Then a projectile is thrown for the look to fly on,
+drawn only as the look: on one target (target types 5, 9, 10, 11) from the caster's hands, or falling out of the sky
+when its name says so (comet, meteor, star, hail...); on an area round a target (type 8) as a rain, onto each target it
+hits and two places round it. Heals, buffs, damage over time, lifetaps and point-blank areas have none.
 
 #### Spell bolts: elements and looks
 
@@ -1014,22 +1027,24 @@ has its own colours and motion.
 It ends in a burst (a comet's with a shockwave), all additive light as fire is. Each projectile lights what it passes,
 and its burst flashes (up to 6 lights).
 
+An M2 texture pack can fly a spell look's missile model in a projectile's place ([m2-models.md](M2-Models) "Spell
+effects", the missile stage): that projectile is then not drawn, lit or sparked; its flight and timing are as above.
+
 #### Spell bolts: timing
 
 **The timing stays the server's.** The damage, the messages and the landing (OP_Action 231) come when the server sends
-them. Most of these spells have no projectile in the classic client at all.
+them.
 
-- The player's own cast is known from its start, with its target. The projectile leaves in time to arrive as the cast
-  ends (a bolt flies at 160 units a second, 0.18 to 0.55 s; a comet falls for 0.7 s) and bursts when the landing
-  comes. Arriving first, it waits at the target up to 0.7 s, then fizzles. An interrupted cast's projectile does not
-  leave.
-- Another's cast names no target until it lands, so its projectile leaves then, and the spell's impact particles wait
-  for it to arrive (`SpellEffectCue::delay`).
-- A spell the server flies itself (target type 1, the magician's bolts: an item type 20 missile, `game/missiles.h`)
-  is drawn following that missile, in place of its model, and bursts where the missile ends.
+- A bolt spell's bolt follows the server's missile (an item type 20 missile, `game/missiles.h`) as it flies, and
+  bursts where the missile ends.
+- A projectile thrown for a missile look: the player's own cast is known from its start, with its target, so it
+  leaves in time to arrive as the cast ends (160 units a second, 0.18 to 0.55 s; a fall takes 0.7 s), and waits at
+  the target up to 0.7 s for the landing; an interrupted cast's does not leave. Another's cast names no target until
+  it lands, so its projectile leaves then, and the spell's impact particles wait for it to arrive
+  (`SpellEffectCue::delay`). A spell without a look gets none, and its impact plays at once.
 
-Cast and impact particles still play. Viewer: `--spell-bolt ID` throws a spell's projectile across the view every
-2.5 s (`--lighting modern`).
+Cast and impact particles still play. Viewer: `--spell-bolt ID` throws a spell's bolt or comet across the view every
+2.5 s (`--lighting modern`), drawn as Hailstone's own.
 
 ## The target ring
 
@@ -1071,7 +1086,18 @@ alpha (`display.target_ring_opacity`, at most opaque).
 
 **Max Size** (`display.target_ring_max_size`, 4 .. 40 units, 0 off, the default) is a deliberate difference. It caps
 the radius so a giant's or dragon's ring (AvatarHeight times the model's scale) does not fill the screen; band, dashes
-and chevron follow the capped radius (`game::cap_ring_radius`). Off, every ring is the original's size.
+and chevron follow the capped radius (`game::cap_ring_radius`). Off, the personal ring keeps the original radius.
+
+#### Raid main assist rings
+
+While **Show 3D Target Ring** is on, a steady cyan ring follows each distinct raid main assist target in view, even
+when you have no target selected. If you select the same target, its con ring surrounds the cyan ring. The raid rings
+share the ground projection, Max Size, Glow, and Through Models settings with the personal ring.
+
+RoF2's marker uses the nearest cached group or raid assist target. Hailstone shows the distinct targets from the
+three raid assist slots so the group assist or another raid assist cannot hide the target you are following. A slot
+changes with the server's assist-target update and clears when the target leaves the zone, the assignment ends, or
+you leave the raid or zone. The ring moves with that spawn while it remains the slot's target.
 
 ## Loading screen
 
@@ -1319,7 +1345,22 @@ planet, ray-marched (`render/cloud_renderer.h`, `shaders/clouds.comp`), replacin
    within a second. Snow turns the wind on at those times instead.
 
 Each strike plays thunder1 or thunder2 (sounds 0x8f, 0x90) at random with the flash, a second strike the other one.
-The fades count game updates and continue when the window skips drawing. The fog band is not applied.
+The fades count game updates and continue when the window skips drawing.
+
+The fog band (classic lighting; `game::SceneFog::set_weather_fog`), as `ApplyWeatherState` @0x5a9700 moves it:
+
+- Its first fade-in step takes a 64th of the way from CDisplay's stored fog start and end (+0x134, +0x138) to 100
+  and 1000; each step moves them in by that much, no closer than 100 and 1000. A fog already inside them stays.
+- The fade out moves them back by the same step, 43 times. When it ends bRain (+0x158) is cleared, and the next
+  frame's `CDisplay_ApplyWeatherFog` puts the zone's own fog back.
+- While bRain is set the per-frame fog keeps the stored distances, and SetFog does not pull the far end in by the
+  fade margin.
+- A lightning strike's frame lights the scene white, its fog colour no darker than the player's light level
+  (`CDisplay_UpdateSkyWeatherAndFog`).
+- The modern lighting keeps the zone's fog and has its own storm haze and lightning (Haze, Lightning).
+
+bRainScreen (+0x159) is set once a weather has faded in, and cleared when its fade out ends. While it is set, the
+legacy particle switches of day/night mode 2 are on as at night (`CDisplay_UpdateDayNightSwitch` @0x488030).
 A zero-intensity packet clears the current weather, so a generic EQEmu clear also fades out snow.
 
 This is a deliberate change to RoF2 (a fixed bug), in `game::Weather::update`. Weather_StartEffect @0x5a9cf0 fades
@@ -1625,8 +1666,8 @@ uncompressed A8R8G8B8 `_n.dds` files) and, by their shader, a specular or reflec
 the normal map only with bump mapping on, for its multi-pass lights. Modern lighting always uses them
 (`shaders/zone.frag` `mapped_normal`, `surface_shine`):
 
-- **Normal map:** uploaded as data (not colour). With no tangents in the meshes, the frame comes from screen
-  derivatives. Green runs along +v, as in Direct3D's maps.
+- **Normal map:** uploaded as data (not colour). The frame is the mesh's own tangents ("Mesh tangents"), or the
+  screen derivatives' where a triangle has none. Green runs along +v, as in Direct3D's maps.
 - **Specular** (shader names holding `CBS`, `SB`, `GB` or `Full`, and the packed `CBGG1` class when its map loads): a
   Blinn-Phong sun highlight at `e_fShininess0` (40 when unset), as strong as `e_fGloss0` (0.2), in the vertex's share
   of the open sky.
@@ -1658,7 +1699,7 @@ Equipment environment maps, cubemaps or 2D sphere maps (the cleric epic shield's
 textures for the actor renderer. Sphere-map coordinates follow the native `SkinMeshCBSGE1` vertex shader. A malformed
 cubemap is rejected, not read as a sphere map.
 
-#### EQG surface maps: held MPL, waterfall and lava materials
+#### EQG surface maps: actor MPL, waterfall and lava materials
 
 - **MPL:** keep their separately scaled coverage texture and modulate diffuse RGB per component
   (`saturate(2 * diffuse * coverage)`); alpha stays separate. A missing optional coverage texture keeps the diffuse
@@ -1666,12 +1707,14 @@ cubemap is rejected, not read as a sphere map.
 - **WaterFall:** colour and alpha scroll independently.
 - **Lava:** keeps both scrolling diffuse layers and the shared normal map sampled at both coordinates; the primary
   alpha blends its lit colour against the bump-lit secondary.
-- **Lava2** is drawn as Lava, as the zone draws it (its own formula is not settled, [docs/unknowns.md](Known-Gaps)).
+- **Lava2** on actors, including NPC bodies, samples the rock colour, its alpha mask and its normal at the
+  original mesh UV. The lava colour scrolls by Slide1 and its separate normal scrolls by Slide2. The rock alpha
+  weights the lit rock and its inverse weights the bump-lit lava. Tirranun and the Lava Spider Queen use this material.
 - Over an MPL coverage map a lava material keeps its second layer, the two sharing one slot
   (`render::actor_lava_surface`).
 
-In classic lighting the native surface map is read only for a glowing part. These effects use the display clock,
-wrapped at 100 seconds as the native preshader does.
+In classic lighting the native surface map is read for glowing parts and the lava effects. These effects use
+the display clock, wrapped at 100 seconds.
 
 #### EQG surface maps: additive zone surfaces
 
@@ -2218,6 +2261,47 @@ flora.
 - An edge's samples are counted and evaluated from its lower welded corner, so both triangles on it make the same
   points bit for bit and no crack opens.
 
+## Mesh tangents
+
+A normal map says which way each texel tilts relative to the texture's u and v; to light it, the renderer needs the
+way u and v run across the surface, the tangent frame. The game's meshes store none. The renderers worked the frame out
+per pixel from the screen derivatives (Schüler, "Normal Mapping Without Precomputed Tangents"; `lighting.glsl`
+`pack_normal`), which is flat over each triangle (the triangles show through the bumps), shimmers at grazing angles,
+and only knows the triangle it is on.
+
+Hailstone computes the tangents itself (`assets/mesh_tangents.h`). It is Hailstone's own; the original's bump mapping
+is not followed.
+
+- **When:** as the mesh is built, in the work that already loads it: the zone's geometry in `ZoneRenderer::prepare`
+  (the zone's own triangles in the world, welded across its meshes; the instanced models in their own space), a placed
+  object's (doors, ground items) in `ObjectRenderer::add_model`, a character's as it is dressed
+  (`CharacterLibrary::dress`, off the render thread; a model's undressed mesh in `ActorRenderer::default_mesh`). No
+  mesh is drawn without them, so nothing changes as they arrive. M2 and glTF models come in as zone models or held
+  items and take them there; a glTF file's own `TANGENT` attribute is not read.
+- **Characters:** a WLD character's vertices are stored in their bones' spaces, so a triangle across two bones cannot be
+  measured as stored. `assets::add_character_tangents` skins the mesh into the model's rest pose (as `dressed_bounds`
+  does), works the tangents out there, and turns each back into its vertex's skin space with its handedness;
+  `actor.vert` skins it as it skins the normal and turns the handedness by the skin's determinant. An animated pose
+  bends the tangent with the bones, as it does the normal.
+- **How:** each triangle's tangent and bitangent from its positions and texture coordinates (Lengyel), counted at each
+  corner by the corner's angle. Corners at the same place with the same texture coordinates are welded, within a mesh
+  and across the zone's meshes, so a surface drawn as several meshes shades as one. Each vertex's tangent is made
+  square to its own normal; its w (+1 or -1) is the handedness, the bitangent `cross(n, t) * w`.
+- **None:** a vertex whose triangles' texture coordinates collapse, or whose triangles disagree on the handedness (the
+  seam of a mirrored texture), has no tangent (all 0). No vertex is split, so the meshes' indices and every table built
+  over them stay as they are. A triangle touching such a vertex interpolates an |w| under 1, and the shaders
+  (`tangent_frame`) take the per-pixel frame there, as before.
+- **GPU:** four signed bytes a vertex (`R8G8B8A8_SNORM`). `zone.vert` turns an instanced model's tangent by the
+  placement's own rows (not the normal's matrix) and an animated object's by its motion, and turns the handedness where
+  a placement mirrors; `object.vert` the same by the object's matrix.
+- **Used by:** the EQG zone materials' normal maps (`zone.frag` `mapped_normal`) and a texture pack's normal maps on
+  zones, placed objects and characters (`PACK_NORMAL_T`), and characters' native armour and held-item maps
+  (`actor.frag` `armor_normal_vector`). Plain EQG creature bodies draw no normal map at all (their materials keep the
+  plain path), so they gain nothing. Not changed: the relief's parallax (it needs the texture coordinates' gradients, which the screen derivatives give),
+  and the water's ripples (on a flat surface, already smooth).
+- `display.mesh_tangents` (on by default) and the viewer's `--no-mesh-tangents`: off, every vertex has none and the
+  maps take the per-pixel frame everywhere. Taken by meshes built after the change (the next zone).
+
 ## Texture overrides
 
 Replacement textures, such as upscaled packs, go in a pack folder under `textures/` of the Hailstone folder
@@ -2297,7 +2381,8 @@ of the largest textures held 10 to 30 GiB.
      (`<hash>.k.dds`) for a material that reads the texture's alpha (`TextureOptions::reads_alpha`), the plain file
      for an opaque one;
    - normals as BC5, the mips averaged and renormalised;
-   - roughness as BC4.
+   - roughness as BC4;
+   - a photo material tile's height map (`.h`, "Photo materials") as BC4.
 
    Each file is stored in the rows the WLD meshes read: a BMP source's are flipped, and its normal map's green
    inverted with them, so every pack normal map has green toward +v (PBRify's normals are DirectX's way).
@@ -2321,10 +2406,14 @@ At run time:
   hash, so it keeps its own look.
 - A masked material takes `.m`.
 - The maps (`decode_texture_map`) shade zones, placed objects and characters in the modern lighting: the normal map
-  on a cotangent frame from screen derivatives (the meshes have no tangents; shadows keep the surface's own normal),
+  on the mesh's tangents ("Mesh tangents"; triangles without them on a cotangent frame from screen derivatives;
+  shadows keep the surface's own normal),
   and the sun's and moon's GGX highlight from the roughness map, its 0..1 mapped onto a roughness of 0.5..1 (the
   game's surfaces are never polished).
+- A height map draws the zone's opaque classic surfaces in relief ("Relief").
 - `display.material_maps` (on by default) and the viewer's `--no-material-maps` turn the maps off.
+- `display.mesh_tangents` (on by default) and the viewer's `--no-mesh-tangents` put the maps back on the per-pixel
+  frame, to compare ("Mesh tangents").
 - Every viewer, the model viewer too, takes `--textures`.
 
 ### Photo materials
@@ -2351,7 +2440,12 @@ studio ships:
 - **Detail transfer:** the result keeps the original's colour above about 6 of its texels (1.5 for `sharp`) and takes
   only the photos' luminance detail below that, with part of the original's painted shading, so a rebuilt tile keeps
   the zone's palette and meets the tiles round it.
-- **Files:** colour, normal and roughness maps go through the pack's encoder (BC7, BC5, BC4 with mips), at 512 x the
+- **Height:** with the maps, a tile also gets a height map (`.h`): the materials' displacement maps (each brought to a
+  mean of 0 and a deviation of 1) blended as the photos are, times each material's `relief` (1 unless
+  `materials.txt` sets it, 0..4; grass lower than rock), 0.18 of the map's range a deviation, about its middle. A
+  pack made before height maps gains only them on its next build; a texture given back to the upscaler loses its
+  height map.
+- **Files:** colour, normal, roughness and height maps go through the pack's encoder (BC7, BC5, BC4 with mips), at 512 x the
   pack's scale on a side. A texture with alpha or a variant, or not square, is upscaled.
 - **Resuming:** `PACK/materials.txt` records the rules each tile was made by; a build remakes a tile when its rules
   change, and gives a texture back to the upscaler when the rules drop it.
@@ -2362,12 +2456,36 @@ The studio has rules for the original game's 34 outdoor zones (not the expansion
 the ground only). A texture also drawn with a cut-out somewhere stays with the upscaler. Seen in the zone viewer, not
 in a live session: the layout and seams hold; the photos' repeat still shows on large flat areas.
 
+### Relief
+
+A pack's height map (`.h`) draws a zone's surface in relief: parallax occlusion mapping in `shaders/zone.frag`
+(`relief`). It is Hailstone's own; the original draws flat textures. `display.relief` (Options > Graphics, Ground
+Relief; on by default, off on the Low tier) switches it at once; the viewer takes `--no-relief`.
+
+- **Where:** the classic effect's opaque surfaces with a pack's normal or roughness map, in the modern lighting
+  (`ZoneRenderer::Draw::height_slot`, sent in `params.w`). Not alpha-tested or blended ones: the depth pre-pass
+  (`zone_depth.frag`) tests the alpha at the unmoved texture coordinates. Not water or lava, placed objects or
+  characters.
+- **How:** the view ray is marched down through the height field (8 to 24 steps, more at grazing angles, refined
+  between the last two), and the colour, normal and roughness are read where it meets it. The frame is the texture
+  coordinates' gradients along the surface, from the screen derivatives (the meshes have no tangents).
+- **Depth:** 0.6 world units from the map's 0 to its 1, faded out between 120 and 260 units away and at grazing
+  angles (where the steps would show).
+- **Shadow:** a second march toward the sun or moon from where the ray met the field shadows the relief itself
+  (the sun's term only). It is soft (what rises over the ray further from the hit counts for less) and takes at
+  most 0.8 of the sun: hard and full, a small stone's shadow read as a hole in the ground.
+- **What stays flat:** the depth buffer and the silhouettes (writing a depth would turn off the early depth test and
+  move what the temporal passes rely on), and the sun's shadow map.
+- **Cost:** in Qeynos Hills at 1280 x 720 on an RX 9060 XT, the zone pass took 0.1 to 0.2 ms more with relief and
+  pack maps than with the colour alone (zone viewer, `--gpu-timing`).
+
 ### Model overrides
 
 A texture pack can replace a zone's placed objects: `PACK/models/<zone>/<object>.glb`, a binary glTF 2.0 file named
 after the object (`TREE1_ACTORDEF` or `TREE1`, any case), is drawn in its place (`assets/model_overrides.h`, read
 with cgltf). The pack folder is the one `display.texture_folder` (the viewer's `--textures`) chooses; files are read
-as each zone loads.
+as each zone loads. An extension may read other kinds of model file there: its `register_model_loader` names the file
+extension, and `<object>.<extension>` then stands in as a `.glb` does ([extensions.md](Extensions#hooks) "Hooks").
 
 A deliberate difference from the original, and the look only: collision, picking, ladders and the ambient probe keep
 the game's mesh, so where a player can walk does not change.
@@ -2493,6 +2611,9 @@ premultiplied blend, opaque parts only), drawn before the actors.
   - A corpse is never green, a deliberate difference: the original keeps the green on a corpse that carries the
     flag. Stock EQEmu sends corpses without it.
   - A targeted GM keeps the green, this client's choice; the original fades the target's tint toward white.
+
+An NPC's plate ends with its level and class, `" [12 WAR]"`, while the QoL tab's NPC Level and NPC Class are on (both
+by default; Hailstone's, the original's name sprites show neither; [docs/dev-ui.md](Developer-UI#qol-tab) "QoL tab").
 
 The other colours are not the original's: it gives every NPC but a mercenary one fixed teal tint (`#17b8ad`) and only
 flashes the target's toward white. The con-coloured target plate is Hailstone's look too (`draw_nameplates`).
@@ -2626,6 +2747,7 @@ Options > Graphics notes that FSR 3.1 and frame generation are slow.
 | `display.frame_gen` | 0 | (kept) |
 | `display.lighting` | classic | (kept) |
 | `display.grass` | 0 (Radial Flora off) | (kept) |
+| `display.relief` | 0 | (default) |
 
 The tier is written only to a new install's `hailstone.ini` (one with no `display.` key yet). An existing install
 keeps its settings. Either way the tier is saved as `display.gpu_tier`, and detection does not run again while that
@@ -2676,6 +2798,7 @@ labels.
 | `display.depth_prepass` | 0, 1 | 0 | zone's opaque geometry depth-only first, then coloured with depth test equal (Depth Pre-pass); from the next frame; modern only; viewer `--depth-prepass` |
 | `display.distance_blur` | 0, 1 | 1 | far distance's slight blur; modern only |
 | `display.horizon_hills` | 0, 1 | 1 | land round an outdoor zone past its edges (Horizon hills); modern only; viewer `--no-horizon` |
+| `display.relief` | 0, 1 | 1 | a texture pack's height maps drawn in relief (Ground Relief, "Relief"); modern only; switched at once; viewer `--no-relief` |
 | `display.zone_fog` | 0, 1 | 1 | fog bank on the ground past an outdoor zone's edge (Zone edge fog, Zone Edge Fog); modern only; viewer `--no-zone-fog` |
 | `display.volumetric_clouds` | 0, 1 | 1 | clouds marched through the air over plain skies, replacing the painted cloud layer and patches (Volumetric Clouds); modern only; viewer `--no-clouds` |
 | `display.infravision_strength` | 0 .. 100 | 100 | how far infravision raises the dark, percent of the original's (Infravision Strength); 0 as without it; every lighting mode |
@@ -2716,6 +2839,8 @@ labels.
 | `display.fov` | fov units | none | field of view in 512ths of a circle (none: the classic 90, 63.3 degrees across below an aspect of 2); Options shows degrees, 45 .. 120 |
 | `display.gpu_tier` | low, medium, high | (detected) | tier the first start found (Detected settings); while present, detection does not run; kept in `hailstone.ini` with a character's settings |
 | `ui.scale` | percent, 0 | 0 | UI scale (0: the display's); start-up; `--ui-scale` takes precedence |
+| `ui.refresh_fps` | 0, 15 .. 120 | 30 | routine HUD refresh cap, independent of the game frame rate; 0 Uncapped; [docs/dev-ui.md](Developer-UI#ui-refresh-rate) "UI refresh rate" |
+| `ui.skip_unchanged_refreshes` | 0, 1 | 0 | 1: a routine HUD refresh that would show nothing new is not painted (kept windows work either way); [docs/dev-ui.md](Developer-UI#kept-windows) "Kept windows" |
 
 #### Settings: notes
 

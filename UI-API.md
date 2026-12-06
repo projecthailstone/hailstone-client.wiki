@@ -74,6 +74,24 @@ An interface can use
 `hs.UI.chat.Link(slot, 1003, id)` to toggle the group in that tab. The toggle resets its cached text. Calls that
 omit the sixth argument receive the individual messages as ordinary lines.
 
+Pass a seventh argument of `true` to `Text` to apply the selected tab's optional player, channel, mention, and
+timestamp styling. Its version accounts for the styling, so an existing incremental cache refreshes when necessary.
+
+The Chat Window Manager has a separate settings model that reads any open tab without selecting or acknowledging it.
+`ManagerState(revision[, into])` returns the current revision and, when that revision differs, a snapshot with
+`windows`, `tabs`, `categories`, `channels`, `languages`, `fontSizes`, `faces`, `tells`, `melee`, `spells`,
+`textAvailable`, `textEnabled`, and `textFilters`. Window and tab records carry a `slot` and `serial`. Window tabs
+are listed in display order and refer to the logical slots in `tabs`. A caller can reuse `into` across reads.
+
+`ManagerFilters(tabSlot, tabSerial, categoryId, query[, receives, available])` returns the two filter lists for
+that logical tab. A nonempty query searches all categories. The optional tables let the caller reuse the results.
+`ManagerPreview(tabSlot, tabSerial[, into])` renders sample lines as arrays of `{text, color, background?}` spans.
+Colors are `0xRRGGBB`. `ManagerAction(action, slot, serial[, value[, extra]])` applies an edit through the same
+chat settings used by the context menus. The serial guards against a tab or window being closed and its slot
+reused. Move and combine take a destination slot and serial as their last two arguments. Global actions use slot
+and serial zero. Creation and detaching return the resulting tab's slot and serial after success. Manager mutations
+need `commands`.
+
 ## Optional world nameplate presentations
 
 `hs.UI.nameplates` is a generic drawing service, also `require('hailstone').nameplates` for ordinary add-on scripts;
@@ -279,6 +297,13 @@ Callbacks run as their registered source, under the intersection of captured and
 - Native callbacks are refused when their live host authority exceeds the captured or caller scope.
 - Dispatch nesting is limited to eight.
 - A saved function or proxy identity is not a lifecycle token: keep handles and use `IsRegistered`.
+
+## Map label selection
+
+UI API 1.20 adds an optional tenth argument, `selectLabel`, to `hs.UI.map.DrawZone` (`hs.DrawZoneMap`).
+Pass true on a left-button release over the canvas after a click. With the toolbar open on the player's zone,
+the visible saved label under the pointer is selected for the toolbar, or an empty click clears the selection.
+This uses the label's drawn text and dot, respects the canvas clip and map filters, and leaves the return values unchanged.
 
 ## Map overlays
 
@@ -493,6 +518,25 @@ it (`set_class_name`, [docs/plugins.md](Plugins-and-Scripts)), else the stock on
 character select) already carries these. An interface mapping text back to a class, or with its own class list, asks
 `ClassName` by id and keys caches on `ClassNamesRevision()`.
 
+## Class colors
+
+The `settings` module exposes the same per-character palette used in Options and Raid Options. Playable class IDs
+are `1` through `16`. Class colors apply to class labels and to chat names and bubbles with class coloring enabled.
+
+- `ClassColor(classId)` returns `r, g, b` in the range `0` to `1`, or `nil` for an invalid class ID. The original
+  chat colors supply the defaults.
+- `ClassColorPick(classId)` opens the color picker for the class and returns whether it opened. Accepting the
+  picker saves the color. Canceling keeps the current color.
+- `ClassColorReset([classId])` restores the default for the supplied class, or for every class when the argument
+  is omitted. It returns whether the reset succeeded.
+
+Pick and reset return `false` for an invalid class ID or if the character layout is unavailable. Callers without
+`commands` permission get `nil` from the capability gate.
+
+When a stock `/who` result shows a playable class, `character.WhoResults()` includes `displayClass`,
+`displayClassId`, and `displayClassOffset` (a one-based byte offset into `line`). These fields are absent when
+the class is hidden or a server extension supplies the result text.
+
 ## Zone entries
 
 API 1.10 adds an optional argument to `map.ZoneName` (flat `hs.ZoneName`): `ZoneName(true)` returns a third value, a
@@ -537,6 +581,37 @@ needs a new major and an explicit migration.
 The API version is independent of the Hailstone release and the plugin SDK ABI, and describes host support, not a
 server's. Flat `hs` bindings use the same guarded closures as the namespaced methods.
 
+API 1.16 adds two packaged artwork reads, both returning a texture, its pixel width and height, or nil.
+`API.assets.InterfaceImage(relativeUiPath)` searches the calling folder, selected interface and approved bases.
+It checks the file's size and modification time on each request for editable artwork.
+`API.assets.InterfaceImageByHash("assets/<64 lowercase SHA-256 hex>.png")` checks the caller's decoded PNG on first use
+against the SHA-256 of its little-endian uint32 width and height followed by its top-first RGBA8 pixels and serves that immutable image from the bounded texture cache. A removed or reloaded owner loses
+its grant. Eviction requires the next caller to resolve and verify the image again. Acquire a current texture
+for every frame. A missing file, mismatched digest or undecodable raster returns nil.
+
+`API.inventory.CanReuseItemRecord(reader)` identifies the host's `Item` reader. A slot painter can opt into
+the third output-table argument when `CanReuseItemRecord(API.inventory.Item)` returns true.
+An overridden reader continues to receive its usual slot and bag arguments.
+
+API 1.15 adds, for the QoL tab's Buff Slot Details ([docs/dev-ui.md](Developer-UI#qol-tab) "QoL tab"):
+
+- `hs.UI.spells.SlotLines(id [, known])` (flat `hs.SpellSlotLines`): `rev, stml`: the spell's effect slot lines alone,
+  coloured as Spell Info's (the QoL tab's colours), joined by `<BR>` (`""` for none), at the player's level. `rev`
+  changes when the lines do; pass the last one back as `known` and only `rev` comes back while nothing changed, so a
+  tooltip asking every frame builds and allocates nothing. nil while `qol_buff_slot_details` is off (or the server's
+  `[qol] buff_slot_details` turns it off) or for an unknown spell.
+
+API 1.14 adds, for the QoL tab's map clicks ([docs/dev-ui.md](Developer-UI#qol-tab) "QoL tab"):
+
+- `hs.UI.map.NpcAt(x, y, minimap [, radius])` (flat `hs.MapNpcAt`): the spawn id of the living NPC whose mark the zone
+  map (or, with `minimap`, the minimap) drew nearest that screen point this frame, within `radius` pixels (default 8);
+  nil when there is none, or the view shows another zone.
+- `hs.UI.map.ClickTarget(x, y, minimap [, radius])` (flat `hs.MapClickTarget`, the target capability): targets that
+  NPC. Returns `ok, why`; false while the player's switch or the server's `[qol]` turns the feature off, the
+  server's `[commands]` deny `/target`, or no mark is there.
+- `hs.UI.map.WalkTo(x, y, minimap [, radius])` (flat `hs.MapWalkTo`, the move capability): walks to that NPC, else to
+  the spot (the navigator; `/nav`'s rule applies). Returns `ok, why`.
+
 API 1.13 adds:
 
 - `procRate` and `procLevel` on `hs.DisplayItemData(n)`'s record: the proc's rate modifier (signed) and the level the
@@ -563,7 +638,7 @@ API 1.13 adds:
   ignored). The texts are shared by every character.
 - The `left` field of `hs.UI.spells.GemInfo` (flat `hs.GemInfo`): a memorized gem's recast time left in milliseconds,
   from the timer its cool-down overlay draws (0 when ready).
-- `hs.UI.spells.SpellDetails` (flat `hs.SpellDetails`) text follows the character's **Show extended spell data**
+- `hs.UI.spells.SpellDetails` (flat `hs.SpellDetails`) text follows the character's **Spell Slot Details**
   option (`show_extended_spell_data`, on by default): with it, recovery, recast, range, effect slots and the landing
   and wear-off messages follow the original's lines.
 - For the Hotbar Manager, in `hs.UI.hotbars`: `PageInfo(bar, page, slot [, into])` (any page's slot, without turning
@@ -771,6 +846,51 @@ fields).
 
 Limits: 128 registrations per VM, 16 per source, 16 per method. After 8 nested hooked calls, calls use the original
 method. Hooks do not cross independent script/plugin Lua states.
+
+## Trader item lookups
+
+UI API 1.17 adds `hs.UI.inventory.LookupTraderItem(slot)`, the same lookup as Ctrl+Shift+left-click in the Trader window.
+Pass a 0-based Trader slot index, matching the suffix in `BZR_BazaarSlot0`, `BZR_BazaarSlot1`, and so on.
+The call requires `actions`. It returns true when it opens Bazaar Search and submits the clicked item's name
+with the default filters. It returns false if Trader is closed, the slot has no current item, or a search is
+already running. Wait for `hs.UI.windows.ChildState("BazaarSearchWnd", "BZR_QueryButton")` to report enabled
+before reading the results in `BZR_ItemList` with `hs.UI.windows.ListInfo` and `hs.UI.windows.ListRow`.
+
+## Network and rendering telemetry
+
+UI API 1.18 adds `hs.UI.network.Stats()` for compact network meters. The seven return values, in order, are
+`pingMs, incomingLossPct, jitterMs, fps, frameMs, sessionEpoch, networkSample`. Unavailable values are nil.
+
+- Ping is the most recent measured round trip from a UDP send to its reliable acknowledgment or periodic
+  session-stat reply. The local send buffer's wait is excluded.
+  Jitter is smoothed absolute variation between successive RTTs from reliable acknowledgments and needs at least two.
+- Incoming loss is the percentage of server datagrams missing on this session, estimated from the cumulative
+  counters in the latest session-stat exchange. The zone's regular exchange runs every 30 seconds.
+- FPS counts real frames successfully presented over a short sample. Frame time is the latest interval between
+  those frames in milliseconds. Generated frames and the frequency of Lua HUD redraws do not affect the count.
+- The opaque session epoch changes when the zone connection changes. The sample number changes on each new RTT.
+  A history display can use the epoch to clear old data and the sample number to skip duplicate readings.
+
+Reading the metrics sends no requests. Network values are only available while the zone connection is active.
+
+## Chat bubble settings
+
+UI API 1.19 adds `hs.UI.chat.BubbleSettings([revision[, into]])` and
+`hs.UI.chat.SetBubbleSetting(key, value)`. The reader returns the current revision and, when it differs from the
+argument, a settings record. Pass a retained plain table as `into` to reuse it. The writer requires `commands`
+and an active character layout. It returns false for unknown keys, out-of-range values, or values of the wrong type.
+
+- Boolean keys include `enabled`, `channelSay`, `channelGroup`, `channelGuild`, `channelRaid`, `channelShout`,
+  `channelTell`, `channelEmote`, `channelOOC`, `own`, `players`, `npcs`, `pets`, `showName`, `showBadge`, `tail`,
+  `los` and `combat`.
+  The default sources are `channelSay`, `own`, and `players`. Set `npcs` to opt into attributed nearby NPC dialogue
+  on the Say channel. Pet speech uses `pets`.
+- Numeric keys include `size` and `width` (pixels), `opacity` (percent), `lines`, `offset` (pixels), `duration` and
+  `fade` (seconds), `distance` (world units), and `limit`. The three colors (`background`, `textColor`, `border`)
+  are RGB integers. `lines` ranges from 2 to 6 and `limit` ranges from 1 to 10. Both default to 4.
+- Choice keys include `preset` (`classic`, `color`, `contrast`, `custom`), `colorMode` (`neutral`, `channel`,
+  `class`), `longMode` (`expand`, `wrap`, `clip`), `stack` (`replace`, `stack`), and `overlap` (`shift`, `hide`).
+  Applying a preset changes its appearance fields together. Editing one of those fields selects Custom.
 
 ## Adding a new client feature
 

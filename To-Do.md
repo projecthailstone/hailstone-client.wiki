@@ -69,14 +69,11 @@ The steps are in [`docs/plan.md`](Plan#road-to-10) "Road to 1.0". This section m
 
 ### 0.11, real estate
 
-- [ ] Placement: the ghost's wall and surface fit, free mode's mouse moves, the flatness test.
-- [ ] **The rest of the housing windows.**
-  - Item-move pre-checks and button greying.
-  - Alternate-currency deposits.
-  - NPC-item binding.
-  - The item menu's unbuilt entries.
-  - Neighborhood polls and vote window.
-- [ ] Played live on a server with housing; the real estate rows of [`docs/unknowns.md`](Known-Gaps) settled.
+- [x] Placement modes, surface fit, item preview status, and placed NPC preview binding.
+- [x] Item filters, Locate, storage from the cursor, placement from storage, item-specific context actions, and alternate-currency escrow.
+- [x] Neighborhood voting and trophy windows when the server supplies their state.
+- [ ] Saved layouts, bulk restore, and undo.
+- [ ] Verify housing interactions live and complete the remaining permission and item-move checks in [`docs/unknowns.md`](Known-Gaps).
 
 ### 0.12, memory and soak
 
@@ -155,7 +152,8 @@ Server-dependent systems stock EQEmu never sends keep their live checks open pas
 
 - [x] Explicit-position legacy particle switches drawn from server door records and the player's `spells.eff`/global sprites, waterfall cascades included.
 - [x] **Live waterfall rendering acceptance.** Seen live in the Stonebrunt Mountains (effect-142 switches, doors 41 and 44). Open: the level gates of the second and third slots (tested with a level-69 character).
-- [ ] Connect the native day/night switch mode-2 rain-screen override and one-second shutdown tail (unknowns.md).
+- [x] Connect the native day/night switch mode-2 rain-screen override (bRainScreen from the weather's fade).
+- [ ] The legacy particle switches' one-second shutdown tail (unknowns.md).
 
 ### Server map ownership
 
@@ -334,6 +332,9 @@ Server-dependent systems stock EQEmu never sends keep their live checks open pas
 - [ ] The 0x2C loader in EQGraphicsDX9.dll: the fields read past and the polygon flags word (unknowns.md, World rendering).
 
 ### Items and commerce
+- [ ] Confirm the pending item completion owners and the remaining zone report and client verification contracts in [Unknowns](Known-Gaps#items-inventory-and-commerce).
+- [ ] Verify instance selection and PvP leaderboard details against a server that produces complete replies.
+- [ ] Investigate the 11 deferred entries in [Future commerce packet investigation](Known-Gaps#future-commerce-packet-investigation) using server senders or packet captures. Reproduce merchant recovery and pending item completion end to end before enabling their actions.
 - [x] **No OP_MoveItem from an inventory or bag slot while casting** (EQEmu kicks for it; [docs/mechanics.md](Mechanics#item-moves-while-casting) "Item moves while casting"). Tests: `tests/bag_windows_test.cpp`.
 - [x] **The original's item moves while casting, read**: RoF2's slot click does nothing, silently, during a cast that is not a bard song (CInvSlot::HandleLButtonUp @0x695670). Hailstone refuses only a pickup, with a line of its own: a deliberate difference ([docs/mechanics.md](Mechanics#item-moves-while-casting) "Item moves while casting").
 - [x] **A window per bag slot (Pack<n>, BankPack<n>, SharedBankPack<n>); a swapped bag closes its window** ([docs/dev-ui.md](Developer-UI) "Pack1..10"). Tests: `tests/bag_windows_test.cpp`, `tests/inventory_bags_key_test.cpp`.
@@ -362,6 +363,7 @@ Server-dependent systems stock EQEmu never sends keep their live checks open pas
 - [x] **World tradeskill station distance closure** in recipe, Experiment and hidden modes, with out-of-reach and busy replies and world-only quantity/mold/batch cleanup. Carried tradeskill bags stay when only the station closes.
 - [x] **The service windows' ranges and timers checked against the original** ([docs/mechanics.md](Mechanics#leaving-an-npc-interaction) "Leaving an NPC interaction"). Open: the mercenary liaison's check cadence ([docs/unknowns.md](Known-Gaps)) and walking away from each service live.
 - [x] **Trades with players cancel out of range:** beyond the partner's avatar height + 20, on the same 500 ms check as hand-ins; outstanding items and coin return through the server. Checked: CTradeWnd::OnProcessFrame @0x780b50.
+- [x] **Trades with players: answers nobody asked for are cancelled** (EQEmu re-points the trade to whoever answers; [docs/mechanics.md](Mechanics) "Trade answers nobody asked for"). Mock-server tests only.
 - [ ] **Trades with players: a click on an empty trade slot** puts the cursor item in that slot, as CInvSlot::HandleLButtonUp @0x695670 does for player trades and NPC hand-ins alike. Hailstone does that for NPC Give slots only; player trades still merge into a matching stack or take the first free slot ([docs/protocol/rof2-packets.md](Protocol-RoF2-Packets), TradeRequestAck).
 - [ ] **Trades with players: the merchant page-handler-2 exception** ([docs/mechanics.md](Mechanics#leaving-an-npc-interaction) "Leaving an NPC interaction"). Live separation checked 2026-11-18: walking or teleporting out of reach cancels, items and coin intact.
 - [x] Partial-stack looting asks the quantity (EQEmu ignores it); Link All; the loot music (entry 5 has no asset).
@@ -413,8 +415,8 @@ Server-dependent systems stock EQEmu never sends keep their live checks open pas
 - [x] /guildstatus sends the original's 140-byte GuildStatus_Struct, which EQEmu accepts (it dropped the 128-byte one).
 - [x] The trade partner leaving the zone cancels and closes the trade, as msgEQRmPlayer does.
 - [x] Keep-alive packets: `00 06` after 15 s idle (14.8 s login, 44 s chat) (515e7ef; checked live; EQEmu drops an idle client at 60 s without them).
-- [x] Login: the kick request after 302/114 (eqmain's 0x16 / 0x32) with a Yes/No box (5c3a3cc; EQEmu never sends 302/114, mock tests only).
-- [ ] Login: the reply's two leading bytes (unused by OnPlayerLogin), pushes 0x25 to 0x30 (EQEmu sends only 0x31).
+- [x] Login: remove an existing session after confirmation. Handle the kick reply and the offline Trader or Buyer cancellation flow through the final play result.
+- [ ] Login: the reply's two leading bytes and pushes 0x25 to 0x2d.
 - [x] **The world and zone link-death timeout is the original's 180 s of silence** (Params 0x12, UdpConnection +0x15c), not 15 s.
   - 15 s is the keepalive delay (Params 0xe) and /offlinemode's exit window (0x3a98 @0x53ddc3).
   - Login (14.8 s) and chat (44 s) keep the client's limits ([docs/unknowns.md](Known-Gaps)). Checked live 2026-10-31.
@@ -445,9 +447,10 @@ Server-dependent systems stock EQEmu never sends keep their live checks open pas
 - [x] The guild bank in every guild hall zone; an instanced hall only for the guild whose plot holds it.
 - [x] The plot, manage, items, neighborhood and plot search windows and the item context menu, in both packs.
 - [x] Placed objects drawn in the world (collision, right-click menu), placement mode with its keys, the area check and the 0x711a confirm.
-- [ ] Placement: the ghost's wall and surface fit, free mode's mouse moves, the flatness test (unknowns.md).
-- [ ] Play it live against a server with housing (Project Triune) and settle the rows of the real estate section in unknowns.md.
-- [ ] The item-move pre-checks and button greying, alternate-currency deposits, the NPC-item binding, the item menu's unbuilt entries, the neighborhood polls and vote window (unknowns.md).
+- [x] Placement controls, surface fit and preview feedback in all four modes, including placed NPC previews.
+- [x] Housing item list filters, placement, location, storage, item-specific menu actions, and housing item exports.
+- [x] Alternate-currency escrow, neighborhood voting, and trophy windows.
+- [ ] Saved layouts, remaining client-side permission checks, and live housing validation. See the real estate section in unknowns.md.
 
 ## 2. Looks and sound
 
@@ -525,6 +528,9 @@ Fog, weather, sky, EQG surfaces, lighting and spell particles are a look-and-fee
   - Open: an install from the real GitHub on Windows; measuring an integrated GPU (Intel Iris Xe), NVIDIA and Windows' drivers; the 17 live textures the decoder cannot read; a pack's settings changing without a new pack; a pack applied without a restart.
 - [x] **Photo materials in built packs** ([docs/graphics.md](Graphics#photo-materials) "Photo materials"). A classic zone's ground tiles rebuilt from Poly Haven's CC0 photo textures by the studio's rules, keeping the original's layout and colour; a zone file may set a material's colour in its art. The 34 classic outdoor zones built.
   - Open: the expansions' zones; the photos' repeat on large flat areas; a material tile preview in the studio; the studio's size estimate ignores the material tiles.
+- [ ] **Relief on photo ground** ([docs/graphics.md](Graphics#relief) "Relief"). Built packs' photo material tiles get a height map from the materials' displacement (`relief` per material); the zones' opaque classic surfaces draw it with parallax occlusion mapping and its own sun shadow. Seen in the zone viewer (Qeynos Hills), not in a live session.
+  - Ground Relief in Options (`display.relief`), off on the Low tier. The studio's rules set `relief` per material (hailstone-texstudio).
+  - Open: the other 33 zones seen; the normal maps faded with distance (they show the photos' repeat); placed objects and EQG terrain; the upscaled textures (a height from their normal maps); the studio's size estimate leaves out the height maps.
 - [x] **Model overrides** ([docs/graphics.md](Graphics#model-overrides) "Model overrides"). Binary glTF models in a texture pack drawn in place of a zone's objects; collision stays on the game's mesh.
   - Open: doors and other moving objects (the object renderer); a scale or offset for hand-made models.
 - [x] **Generated trees** ([docs/graphics.md](Graphics#generated-trees) "Generated trees").
@@ -569,7 +575,7 @@ Fog, weather, sky, EQG surfaces, lighting and spell particles are a look-and-fee
   - Not yet in a session, with the camera moving, or on an NVIDIA GPU.
 - [x] **Upscaler add-ons, each in its own repository** against `sdk/hailstone_upscaler.h`, released as 1.0.0 for clients from 0.7.2-beta.
   - Intel XeSS (projecthailstone/hailstone-xess): Windows only (the SDK ships no Linux build); any vendor's GPU.
-  - AMD FSR 4 (projecthailstone/hailstone-fsr4): Windows only; RX 7000 and 9000.
+  - AMD FSR 4 (projecthailstone/hailstone-fsr4): on Windows AMD's runtime, RX 7000 and 9000 only; from 1.1.0 on Linux x64 and arm64 Vela's fsr4vk provider (GPL-3.0, FSR 4.1.1 INT8) on any GPU with the Vulkan features it needs. Run on an RX 9060 XT (RADV) and an AYN Odin 3 (Adreno 830, Turnip).
   - NVIDIA DLSS is not planned: its licence forbids use under an open-source licence and puts logo and approval duties on the application.
 - [ ] AMD FSR 4 add-on: the FidelityFX SDK's licence file lists its signed DLLs under MIT; confirm that with AMD.
 - [x] Upscaler add-ons: XeSS and FSR 4 are listed in the add-on index (since 0.7.2-beta).
@@ -598,6 +604,8 @@ Fog, weather, sky, EQG surfaces, lighting and spell particles are a look-and-fee
 - [ ] The updater on Windows: WinHTTP and the install's renames of the running `hailstone.exe` and its DLLs (compiles; not run).
 - [ ] Windows: a power cut between moving the running `hailstone.exe` into `previous/` and moving the new one in leaves no program ([docs/updater.md](Updater#limits-and-open-points) "Limits and open points"). Linux and macOS keep the old file until the new one replaces it in one rename (hard link into `previous/`); Windows cannot replace a running program's file, so an order without that moment is still to find (a launcher stub, or a staged name the next start swaps in).
 - [x] The box set's other windows (`--box-child`) have no updater and fetch no add-ons: only the first window downloads and installs (tests/updater_test.cpp).
+- [x] **Box set New account** (both packs): an account and its character added to a set without a login (`ui::box_add_account`, `hs.LoginDo("boxAccountNew")`); the character unchecked until a character select lists it. Unit and Lua bridge tests; the login screens' card and page are not driven by a test. Not tried live.
+- [x] **Box sets started from the world** (both packs): BoxLaunchWnd lists the server's sets, ticks for this run only, characters already online greyed out, and Start adds the ticked ones to this window's launch (`hs.BoxSets`, `BoxLauncher::add`). The window that started a set writes its own status file while it plays in it. Unit, Lua bridge and UI pack tests. Open: not built or run yet; not tried live (a solo login starting a set, a box window starting the rest, the grid in game).
 - [ ] A lock between Hailstone windows the client did not start (two copies opened by hand): each still has its own updater and add-on manager on the same `download/` and `addons/` files.
 - [ ] A release job in CI (packages, manifest, signature, upload).
 - [x] **Crash reports of release builds name functions:** release and nightly builds keep their debug information aside (`HAILSTONE_SEPARATE_SYMBOLS`, `release-symbols/<version>/<platform>/`), Linux reports carry the build ID, and `tools/symbolize_crash.py` names their frames ([docs/hardening.md](Parser-Hardening#crash-reports-from-release-builds) "Crash reports from release builds").
@@ -617,6 +625,8 @@ Fog, weather, sky, EQG surfaces, lighting and spell particles are a look-and-fee
 - [x] **Install and uninstall from a GitHub link on the login screen**, scripts and plugins: content rules, the Lua and library checks, `addons/installed.txt`, a journaled install undone when cut off. The server's own listed and not removable. The Modern pack's card, the Gamepad pack's page and the client's own window.
 - [x] **The add-on store:** every add-on of the signed add-on index with its manifest (held to the index's name and key), Install through its card; the Modern pack's add-ons card beside the characters card.
   - Open: listing the real index live, and index lines for add-ons beyond Project Triune's.
+- [x] **Find servers** ([docs/server-index.md](Find-Servers)): the signed server index from projecthailstone/hailstone-server-index, on the Modern pack's Servers card, a Gamepad page, the client's own window and the first-start setup. Add saves a listing as a server and offers its required add-ons' cards one after another; a saved one is offered the list's new address.
+  - Open: the list fetched live by a released client; a live login through a listed server; the listing policy.
 - [x] **Lua Scripts window** (`ScriptsWnd`, both packs, the EQ menu's Lua Scripts row, Gamepad More > Lua Scripts).
   - Every script in the folders with its state; Run / Stop / Pause; the reason a script may not run.
   - A per-character Autorun list (`scripts.ini`), started at the login's zone-in, not again at a zone change.
@@ -642,6 +652,12 @@ Fog, weather, sky, EQG surfaces, lighting and spell particles are a look-and-fee
 - [x] `mq.delay` and the hooks' number answers defined for NaN, infinities and huge numbers.
 - [x] `${Int[...]}` and `float.Int` defined for NaN, infinities and huge numbers.
 - [x] `mq.TLO` values' metatable locked, so a script cannot swap in a `__gc`.
+- [x] **`require('lsqlite3')`, `require('lfs')` and `mq/PackageMan` built in** ([docs/plugins.md](Plugins-and-Scripts#databases-and-files) "Databases and files"): SQLite in `mq.configDir`, held to the runaway limit, a size and a count, no ATTACH of a file; LuaFileSystem's API over `std::filesystem`; MQ's PackageMan installing nothing. Unit tests only; not built with MSVC, not tried with a real MQ script.
+- [x] **lazbis's needs** (scripts/lazbis): `bit32`, `debug.getinfo`, `mq/icons`, `mq.CreateTexture`, MQ's chat link functions, the ImGui calls it uses, `${Window[window/child]}`, `${MacroQuest.Path[resources]}`, `${Plugin[mq2mono]}` for HSMono, the Expedition window's lockout columns in the original's order. Unit tests only; not tried in game.
+- [ ] **lazbis, still open:** `/link <item>` (MQ2LinkDB, a plugin of its own).
+- [x] **Script folders:** scripts run from `scripts/lua/` only, shared modules in `scripts/lua_modules/`, every script's settings in its own `scripts/config/<name>/` (made at start; `${MacroQuest.Path[config]}` gives it while a script asks). What is left in `scripts/` itself moves into `scripts/lua/` at start or at `/lua run`; settings are not moved.
+- [ ] **HSMono programs' settings folders.** A host function giving `scripts/config/<program>/` (E3 in `scripts/config/e3/`), and HSMono answering `${MacroQuest.Path[config]}` with it for each program; the HSMono side is in its own repository.
+- [ ] **lsqlite3's callbacks:** `create_function`, `create_aggregate`, `create_collation`, `busy_handler` and the hooks, each run inside a protected call of its own (as `exec`'s callback now is) and on the thread that runs the statement, then put back.
 - [x] **MQ's `Math` TLO (its Calculate arithmetic), `If` and `Range`,** and the rest of MQ's int, float and string members with MQ's edge cases (`mq/calc.h`).
 - [x] The TLO members E3 reads on `Me`, items, spells, `Target`, spawns and `Group` (aggro, AAs, disciplines, gem and cast timers, augments, item links, the client's own stacking rules for `StacksWith` / `WillLand`). Unit tests only; not tried with E3.
 - [x] MQ's `FindItemBank`, `FindItemBankCount` (the bank and shared bank, bags included, by name or id) and the top-level `AltAbility` (any AA the table holds; a name's rank: [docs/unknowns.md](Known-Gaps)). Unit tests only.
@@ -689,6 +705,11 @@ Fog, weather, sky, EQG surfaces, lighting and spell particles are a look-and-fee
   from `uifiles/default` only; the Lua packs' (`UiTextures::spell_icon`) take as many sheets as the UI's
   `A_SpellIcons` lists, so a server UI with more sheets shows its later icons in the packs only.
 - [ ] Map legacy window placement to matching pack-specific windows where the Modern and Gamepad layouts can use it.
+- [ ] **Kept windows in the shipped packs** ([docs/dev-ui.md](Developer-UI#kept-windows) "Kept windows"). Modern's HUD lib (`lib/hud.lua`,
+  `lib/escape.lua`, `lib/theme.lua`) no longer stamps frames or reads the clock while settled. Left: the windows'
+  own frame stamps (`chat.lua`, `target.lua`, `hotbuttons.lua`, `raid.lua`, `spellbook.lua`, `lib/bufftray.lua`,
+  `lib/itemtools.lua`, ...), Gamepad's windows, and the Volatile reads `LuaUi::volatile_windows` names (`hs.BuffSlot`,
+  `hs.GemInfo`, chat's `hs.UI.chat.Windows`) classified by what they actually read.
 - [x] **Accessibility** (presentation, so Hailstone's own, not a RoF2 rule; [docs/dev-ui.md](Developer-UI#accessibility) "Accessibility").
   - [x] Colour Vision (deuteranopia, protanopia, tritanopia): the con colours everywhere `game::con_rgb` reaches, and
     the packs' health, good and bad colours. Con Labels for the target.
@@ -785,6 +806,8 @@ Fog, weather, sky, EQG surfaces, lighting and spell particles are a look-and-fee
 - [x] /follow helped by the mesh (round corners and walls, unstuck, a 400 leash), switchable with `nav.follow`.
 - [ ] /follow's help live (following a player round corners and through a doorway).
 - [ ] Lifts, jumps and safe drops as off-mesh links (drops checked against the fall-damage rules).
+- [x] **Ladders and banks out of the water** ([docs/navigation.md](Navigation#links-drops-swims-and-ladders) "Links: drops, swims and ladders", "Water"). Ladder links both ways from the zone's ladder placements, climbed by looking up or down them; a swimmer heads up at a shore along the path, not only at a corner; the climb out of the water limited to the measured 4. Walked offline over the zone's collision (Qeynos's well, Oggok, Blackburrow); not tried live.
+- [ ] **Ladders, open** ([docs/unknowns.md](Known-Gaps) "Ladders on a walk"). Ladders found but not walked in Cabilis East's towers and some canal ladders, Ak'Anon, Lake Rathe, Permafrost and a few in the Guks; climbing a ladder out of the water is slow for a human-sized body; live tries.
 - [ ] Walks across zones (`/travel <zone>`) over the zone lines and zone points.
 - [x] **The map's World view and zone finder** ([docs/navigation.md](Navigation#zone-atlas) "Zone atlas"; modern pack). Atlas pages zoomed and panned; zones searched by name; another zone's map; routes over the server script's zone links or the zone points learned per server; the exits on the map and "Walk there" through the next zone line. Not tried live.
 - [ ] **Zone atlas, open.**
@@ -825,6 +848,15 @@ Fog, weather, sky, EQG surfaces, lighting and spell particles are a look-and-fee
 - [ ] Live: inventory, bags, merchant, loot, a linked item, a two-hander, a ring pair; the gamepad pack.
 - [ ] The Advanced Inventory's bank rows; focus effects by strength; the weights tuned with players.
 
+## QoL tab ([docs/dev-ui.md](Developer-UI#qol-tab) "QoL tab")
+- [x] The tab in both packs; Spell Slot Details moved there; rows for /mapfilter's NPC consider colours and target line.
+- [x] NPC level and class on name plates and in the target window, the level on map labels too (`qol_npc_level`,
+  `qol_npc_class`); no level and no class tag for merchants, bankers and trainers.
+- [x] A click on an NPC's map mark targets it; Shift + click walks there (`qol_map_click_target`, `qol_map_shift_nav`), on the
+  map and the minimap; the minimap's closer zoom steps (40 to 100).
+- [x] Spell Slot Details: damage per mana, the resist type, an item's proc rate and required level, the delay/damage
+  ratio; the item window's generated effect slots follow the switch too.
+
 ## Isometric camera ([docs/isometric.md](Isometric-Camera))
 - [x] The camera (type 7): pitch, field of view, free turn, zoom, easing; fog, far plane, region and shadow cascades measured from the player; `/camera`.
 - [x] WASD relative to the camera (or classic: `camera.iso_wasd`), the turn keys turning the camera, the gamepad's sticks.
@@ -837,8 +869,60 @@ Fog, weather, sky, EQG surfaces, lighting and spell particles are a look-and-fee
 - [ ] Whole objects fading as one; tuning the cut, the roof and the silhouette against real zones.
 - [ ] Live: the roof in buildings, caves and stacked dungeons; the silhouette; the hover ring; the options in both packs.
 
+## M2 models ([docs/m2-models.md](M2-Models))
+- [x] Extension hooks ([docs/extensions.md](Extensions)): texture decoders, model loaders, zone hooks; `cmake/extensions/<name>.cmake`.
+- [x] MPQ archives: versions 1 to 4 with classic tables; zlib and bzip2; encryption; delete markers; a folder's search order; the pack's `m2/assets.txt` naming the folder; `mpqdump`.
+- [x] Check against a real reference data folder: every listed file reads (`mpqdump check`, `HAILSTONE_MPQ_DIR`).
+- [x] Check against patch archives made with MPQ tools: 69 archives, every file reads.
+- [ ] Check archives of each tool's other settings (other compressions, versions 3 and 4).
+- [x] BLP textures, as a texture decoder (BLP2: palettized, DXT1/3/5, BGRA; `mpqdump texture`).
+- [x] Static M2 models (versions 264 and 272) as zone object replacements (`.m2`, `.m2ref`), and added objects with no collision (`placements.txt`); their textures from the archives or beside them; `mpqdump model`.
+- [ ] M2: layers over the base layer, the modulate blends, texture and colour animation; the chunked kind (MD21) when there are files to check it against.
+- [ ] WMO models: an extension of their own, beside `m2` (the MPQ and BLP readers shared).
+- [x] Item models: weapons and shields from `m2/eq_item_model_overrides.txt` (`[model <n>]` blocks; an extension hook, `assets/item_model_hooks.h`), held, on the ground and in the item preview; `kind` for the shield point and the hit sounds; `roll`, `tilt`, `offset`; each model read once a pack (`has_item` no longer reads it).
+- [x] Item looks by Item.dbc id (`itemdbc`; DBC tables, [`docs/formats/dbc.md`](Format-DBC)), `m2/item_visuals.txt` and the `m2items` tool; glows (`effect<0-4>_m2model`, an item's ItemVisuals) on the M2's attachments, played on the hand that holds the item (`app::ActorGlows`).
+- [ ] Item glows on a dropped item and in the item preview (only held items show them).
+- [ ] `m2items`: item names in item_visuals.txt's comments from a list the player gives (a server's item table), as Item.dbc has none.
+- [ ] Item models: check against a server, an item with `idfile` IT1000000000 on a stock RoF2 client and on Hailstone ([docs/unknowns.md](Known-Gaps)).
+- [x] M2 animation: sequences, global sequences, bones and their tracks, `.anim` files; sampling and posing as the reference client does (`m2_pose`).
+- [x] M2 billboard bones turn to the camera in effects (spell effects, glows, a held item's own parts).
+- [ ] M2 animation: blending between sequences; the other tracks and billboards outside an effect.
+- [x] M2 particle emitters and ribbons read; plane, sphere and point emitters run over time (`M2EmitterRun`).
+- [x] M2 particles drawn as an EQ spell effect's cast or impact stage (the hook `game/effect_hooks.h`).
+- [x] M2 spell looks: `m2/eqspell_overrides.txt` (`[spell <n>]`, `[effect <n>]`) and `m2/spell_visuals.txt` (`[spell_visual <n>]`), else the archive folder's spell tables; a look's kits at the spawn's spell points; `m2spells` (in place of `m2/spells.txt`).
+- [x] M2 spell looks: the missile stage, on the server's spell missiles (bolt spells) and on projectiles thrown for it.
+- [x] M2 spell looks: the kits' sounds at the cast and impact stages (`<kit>_sound`, picked by weight), in place of the game's stage sound.
+- [x] M2 spell looks: the missile's sound, looping on it as it flies.
+- [x] M2 spell looks: the state kit, on the player, its pet and its target while a buff or debuff lasts.
+- [ ] M2 spell looks: weapon points on the held item (its M2's attachments), the special points, a kit's attached models' roll ([docs/unknowns.md](Known-Gaps)).
+- [x] M2 spell effects draw the model's animated mesh too: bones, batch colours, transparencies and texture transforms.
+- [ ] M2 spell effects: the modulating blends, the spell particle density and opacity settings.
+- [x] M2 ribbons run and drawn (`M2RibbonRun`), in spell effects and on held items.
+- [x] M2 particles drawn as models (an emitter's model): turned, tumbling, sized and tinted as the reference client's.
+- [ ] M2 particles: child emitters, ground placement.
+- [ ] M2 ribbons: modulating blends (5 and 6), the colour blended along a triangle, replaceable textures.
+- [x] A held M2 item's own particles and posed batches (on billboard or moving bones) play on the hand, as an effect.
+- [x] A held M2 item drawn animated in the character renderer: each batch's colour, transparency and texture motion (the actor surface's tint and texture transform), its layers, its own texture's layers, blend 4 scaled by alpha.
+- [ ] M2: environment-mapped batches; a batch's second texture and second texture coordinates; animated parts on dropped items.
+- [ ] Posed M2s in the character renderer (bones moving an item's mesh), characters.
+- [x] M2 creatures in place of EQ's models ([docs/m2-models.md](M2-Models#creature-models) "Creature models"): `m2/eq_race_model_overrides.txt`, a race drawn as a `CreatureDisplayInfo` row (skins, geosets, scale), converted into a character model; the animation mapping with `AnimationData`'s fallbacks; new races (`like`, `name`); `m2races`; an extension hook, `assets/actor_model_hooks.h`.
+- [x] M2 creatures: their own particles and ribbons, on the spawn's bones and its clip's M2 sequence ([docs/m2-models.md](M2-Models) "Particles and ribbons").
+- [x] M2 creatures: walk and run at the spawn's speed over the sequence's `move_speed` ([docs/m2-models.md](M2-Models) "Walk and run speed").
+- [x] M2 creatures: global sequences on the scene's clock and billboard bones turned to the camera, after the clip ([docs/m2-models.md](M2-Models) "Global sequences and billboards").
+- [x] M2 creatures: grip keys for EQ's items in a creature's hands, a race's block's `grip`, `grip_right`, `grip_left`, `grip_shield` ([docs/m2-models.md](M2-Models) "Grips").
+- [ ] M2 creatures: an attack over a run split at the spine ([docs/unknowns.md](Known-Gaps)).
+- [x] M2 creatures: a part's alpha following each spawn's own animation ([docs/m2-models.md](M2-Models) "Parts seen only in another animation"): surface records of its own for a spawn whose clip changes it; parts under the cut not drawn.
+- [x] M2 creatures: an opaque part fading drawn blended, an alpha key's cut times its alpha ([docs/m2-models.md](M2-Models) "Parts seen only in another animation").
+- [x] M2 creatures: a part's colour and texture motion follow each spawn's own clip, as its alpha does ([docs/m2-models.md](M2-Models) "Parts seen only in another animation").
+- [x] M2 creatures: the reference client's blend between clips: the sequence's blend time and curve, a quick change not restarting it, a walk's step carried into a run, the parts' looks and the emitters' tracks mixed track by track ([docs/m2-models.md](M2-Models) "Blends between clips").
+- [ ] M2 characters in place of EQ's models ([docs/research/m2-characters.md](Research-M2-Characters)): 2 character models unarmoured; 3 armour by `ItemDisplayInfo`; 4 the rest.
+
+
 ## 4. Check live (implemented, not confirmed)
 
+- [ ] Check staff actions, petition checkout and follow-up, and Soulmark changes with Guide and GM roles on a server that supports them.
+
+- [ ] **Weather fog band and lightning frame (classic lighting)**: rain started with the GM `#weather` command outdoors on the test server; the fog closes over about a second and returns once the rain fades; a mode-2 particle switch comes on once it is in ([docs/graphics.md](Graphics#weather) "Weather").
 - [x] Shift-click / Ctrl-click quantity flags (checked live).
 - [x] Modern quantity dialog: opened again for another request while its box has the keyboard, the box shows the new amount.
 - [x] Equip slot availability (the profile's slot mask) and auto-inventory's use check, ported.
@@ -902,6 +986,12 @@ Fog, weather, sky, EQG surfaces, lighting and spell particles are a look-and-fee
   - Frame-time measurements beside the memory ones.
   - Sustained play with zoning; Intel hardware.
 - [ ] Shared GPU textures on Linux (a Unix socket passing opaque FDs) and more than 16 clients ([docs/research/shared-gpu-memory.md](Research-Shared-GPU-Memory)).
+- [x] **Device loss recovery** ([docs/research/device-loss.md](Research-Device-Loss)). A lost GPU device (Windows TDR, Linux GPU recovery) rebuilds the renderer and loads the zone again while the game keeps running; `/debug_gpulost` simulates one.
+- [ ] **Device loss recovery, open** ([docs/research/device-loss.md](Research-Device-Loss#open) "Open").
+  - `/debug_gpulost` tried in the client: recovered. Still to do: a real TDR (`dxcap -forcetdr`) and an amdgpu reset, in game, at character select and with a box set.
+  - `VK_EXT_device_fault` read and logged on a loss.
+  - A `DeviceLost` thrown by a renderer's own call (outside `VkContext`) still ends the client.
+  - Driver restart times per vendor, and whether the external upscaler provider can be started again (its `create` is called once).
 
 - [ ] **The layer order does not hold for `net`, `assets` and `platform`: they include headers from above.**
   - The documented order: `app` -> `game` / ... -> `assets` / `net` / `web` -> `core` / `platform` ([docs/plan.md](Plan) and AGENTS.md).
@@ -929,7 +1019,7 @@ Fog, weather, sky, EQG surfaces, lighting and spell particles are a look-and-fee
 
 ## Not planned
 
-Voice macros and audio triggers; the commercial-service windows (the marketplace's funding pages among them); the zone guide, zone path and tribute trophies (no data on EQEmu); Miles' reverb DSP and DLS synthesis; the client's own graphics settings.
+Voice macros and audio triggers; the commercial-service windows (the marketplace's funding pages among them); tribute trophies; Miles' reverb DSP and DLS synthesis; the client's own graphics settings.
 
 ## Memory
 
