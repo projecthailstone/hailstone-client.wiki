@@ -1188,6 +1188,22 @@ Their layers keep their depths between frames, so each map is redrawn only when 
 
 Plants with swaying solid parts in its box force a redraw every frame.
 
+#### Culling: kept sun cascades
+
+With `display.shadow_keep` (on by default; the Options window's Keep Far Shadows in either UI pack switches it from the next frame, and the viewer's `--no-shadow-keep` turns it off), the two far sun cascades are
+not drawn every frame (`render::ShadowCascadeCache`, render/shadows.h):
+
+- Cascades 0 and 1 are drawn every frame, cascade 2 every second frame and cascade 3 every fourth, never both in one
+  frame. In between, a far cascade keeps its map and the view it was drawn with, and the shaders read it with that
+  view.
+- A kept cascade is drawn early when a corner of the slice the camera now sees falls outside its map (less a margin of
+  4 texels for the filter), the light has turned more than about a quarter of a degree, or the zone, the shadow map or
+  its size changed. A frame without shadows draws them all next time.
+- The far cascades' views are 8 % wider than their slices (`kShadowCascadePadding`), so walking or turning slowly does
+  not draw them early. Their texels are that much larger.
+- Moving casters (characters, swinging doors) in the far cascades move in steps: at 144 frames a second, the farthest
+  cascade's shadows change 36 times a second.
+
 #### Culling: merged shadow chunks
 
 The shadow passes need a texture only for alpha-tested materials (leaves, fences). So opaque draws that are neither
@@ -1748,8 +1764,11 @@ wide, capped at 0.05 of alpha so far minified textures leave no specks against t
 - **Zone colour and depth shaders** turn the ramp into a sample mask, intersected with the LOD fade's mask, and leave
   fixed-function alpha-to-coverage off: combined with shader sample-mask output and discard it made terrain vanish on
   a Radeon RX 9070 XT. Both passes share the coverage helper, so cut-out edges match with the depth pre-pass on.
-- **Actor and object world pipelines** keep hardware alpha-to-coverage (no sample-mask output).
-- **Item previews** use a separate actor shader with the explicit coverage mask (no squared coverage on resolve).
+- **Actor and object shaders** write the ramp as a sample mask too (`actor.frag`, `object.frag`), with
+  fixed-function alpha-to-coverage off, for the same reason: their shaders discard, the other half of what failed on
+  the RX 9070 XT. No pipeline turns the fixed-function state on (`tests/depth_prepass_test.cpp`).
+- **Item previews** use a separate actor shader with the same mask, and store alpha 1 in the covered samples (no
+  squared coverage on resolve).
 
 ## Modern lighting
 
@@ -2212,13 +2231,23 @@ when the mist shifts once.
 `VkContext::set_zone_fog_field` and `set_zone_fog` drive a full-screen pass right after the scene, before the AO,
 bloom and upscalers, so they all see the fogged picture.
 
-- Each pixel's line of sight is marched from the camera to the depth (the sky's to 16000 units, at most the far
+- The march runs at half the scene's size (`fog_half_`, RGBA16F: the fog's light, and what shows through), one texel
+  per 2 x 2 block of scene pixels, along the line of sight of the block's top-left pixel (`zone_fog_half_size`).
+- Each line of sight is marched from the camera to the depth (the sky's to 16000 units, at most the far
   plane) in 40 steps, closer together near the camera (step i at reach x s^2, s = i / 40), with a 4 x 4 ordered dither.
   It stops where under 0.1 % shows through.
+- `shaders/zone_fog_up.frag` then blends it over the scene at full size. Each pixel takes its four nearest texels by
+  their bilinear weights over (0.02 + the depth difference as a share of its own depth)^2 (`zone_fog_up_weights`,
+  `kZoneFogUpTolerance`). A near trunk's edge therefore keeps its own fog, not the far land's behind it. A pixel of a
+  thin near shape that none of the four texels landed on, such as a leaf tip against the sky, takes the fog of the
+  nearest of them. Against a full-size march (same build, 1600 x 900), a few hundred pixels per frame like that
+  differed by more than 24 / 255; 99 % differed by at most 1.
+- Nothing within `kZoneFogClear` (300 units) of the camera is fogged, so a pixel whose line of sight ends inside it is
+  skipped, and a longer one starts at the first step that can reach past it. Neither changes the picture.
 - The colour is the haze's 1.35 times as bright (`kZoneFogLift`), with its sun glow (as `apply_haze`).
 - The field is uploaded with each new zone's land.
 
-The pass costs about 0.2 ms of the GPU at 720p, less than the AO.
+At 2560 x 1440 (RX 9060 XT, zone viewer, 2026-12) the march costs 0.25 ms in qeytoqrg and 0.39 ms in qeynos2, and the blend over the scene 0.05 to 0.07 ms. The full-size march it replaced cost 0.97 and 1.54 ms. The performance window shows them as "zone fog (half size)" and "zone fog (over the scene)".
 
 `display.zone_fog` (Options, Zone Edge Fog) turns it off; the viewer takes `--no-zone-fog`, and logs the field and the
 distance past the zone's terrain at the camera.
@@ -2643,9 +2672,8 @@ text behind a surface more than 3 units nearer than the plate's head is not draw
 rendering rule.
 
 - Walls, objects, doors and characters can occlude a name; a pole or wall edge hides only the covered pixels.
-- The target's name is tested too, unless `target_plate_through_walls` (Options > Display "Target Name Through
-  Walls", `display.target_plate_through_walls`, default off) is on. Then it shows through any geometry, a sight the
-  original does not give.
+- **Target Name Through Walls** (`display.target_plate_through_walls`, off by default) allows the target's name to
+  show through geometry.
 - Hidden pixels are dropped. The viewer's `--plate-test-ghost A` can still draw the test names behind the scene with
   an alpha A.
 
@@ -2658,9 +2686,8 @@ version.
 
 #### Name plates: text style
 
-The text's look is Hailstone's choice (the original's name sprites have one fixed font), set in Options > Display
-"Name Plates" (`game/nameplate_style.h`, hailstone.ini keys `display.plate_*`, kept per character like the other
-display options):
+Set the text style in Modern under **EQ → UI Managers → Nameplate Manager → Standard Names**, or in Gamepad under
+**Options → Interface**. The settings are kept per character (hailstone.ini keys `display.plate_*`).
 
 | Option | Key | Default | What it does |
 |---|---|---|---|
@@ -2670,6 +2697,7 @@ display options):
 | `plate_edge` | `display.plate_edge` | 0 | 0 drop shadow one pixel down and right, 1 dark outline all round, 2 none. |
 | `plate_far_scale` | `display.plate_far_scale` | 100 | A name's size at the plates' range (250 units), in %, 25 to 100. |
 | `plate_tag_scale` | `display.plate_tag_scale` | 100 | The lines under the name (a guild, an NPC's owner line) in % of the name's size, 50 to 100. |
+| `plate_full_names` | `display.plate_full_names` | 0 | Widen built-in custom nameplates to display the complete name and its guild or owner line. |
 
 - `plate_font_size`: the names get a font of their own in the atlas at this size, so a large name is not an enlarged
   small one.
@@ -2687,11 +2715,11 @@ original's name sprites sort by depth alone).
   nothing under `game::kPlateFadeFrom` (10 %), all of it from `game::kPlateFadeTo` (20 %), smoothstep between
   (`game/nameplate_overlap.h`). The alpha follows its goal smoothly (tau 0.3 s).
 - The target is never faded.
-- Option `plate_overlap_fade` (Options > Display "Fade Overlapping Names", `display.plate_overlap_fade`, default on).
+- Option `plate_overlap_fade` (**Fade Overlapping Names**, `display.plate_overlap_fade`, default on).
   Off, every name is drawn at full alpha, still nearer over farther.
 
-The target's highlight (dark plate, edge in its colour, bobbing marker) is option `target_plate_highlight` (Options >
-Display "Highlight Target Name", `display.target_plate_highlight`, default on). If the depth pipeline cannot be made
+The target's highlight (dark plate, edge in its colour, bobbing marker) is set by **Highlight Target Name**
+(`display.target_plate_highlight`, default on). If the depth pipeline cannot be made
 (a missing shader), the log says so and the names are drawn over the scene.
 
 #### Name plates: offline check
@@ -2796,6 +2824,7 @@ labels.
 | `display.dynamic_lights` | 0, 1 | 1 | spawns' own lights (`/dynamiclights`); zone load |
 | `display.ao` | 0, 1 | 1 | screen-space ambient occlusion; modern only; viewer `--no-ao` |
 | `display.depth_prepass` | 0, 1 | 0 | zone's opaque geometry depth-only first, then coloured with depth test equal (Depth Pre-pass); from the next frame; modern only; viewer `--depth-prepass` |
+| `display.shadow_keep` | 0, 1 | 1 | the far sun cascades kept between frames, drawn every second and fourth frame ("Culling: kept sun cascades"; Keep Far Shadows); from the next frame; viewer `--no-shadow-keep` |
 | `display.distance_blur` | 0, 1 | 1 | far distance's slight blur; modern only |
 | `display.horizon_hills` | 0, 1 | 1 | land round an outdoor zone past its edges (Horizon hills); modern only; viewer `--no-horizon` |
 | `display.relief` | 0, 1 | 1 | a texture pack's height maps drawn in relief (Ground Relief, "Relief"); modern only; switched at once; viewer `--no-relief` |

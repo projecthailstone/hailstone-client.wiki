@@ -196,7 +196,7 @@ close.
 | 256 | `packets` | see, change, drop and send raw packets (compiled plugins: `OnPacket`, `send_packet`) |
 | 512 | `extend` | change the client's rules as a server's own client does (compiled plugins: the server extension below) |
 | 1024 | `login` | run before the zone-in: from the world login and at character select (above) |
-| 2048 | `net` | open the plugin's own TCP connections (compiled plugins: `tcp_open`, below), for a service the server runs beside the game |
+| 2048 | `net` | open the plugin's own TCP and WebSocket connections (compiled plugins: `tcp_open` and `ws_open`, below), for a service the server runs beside the game; Lua scripts also message the server's add-ons with it (`hailstone.server_message`, [docs/scripting-reference.md](Scripting-Reference)) |
 | 4096 | `web` | web pages: `/url`, `/www`, tabs of its own in the in-game browser (`mq.web`, `hs.Web*` in its windows, `web_*`); http and https only, on the hosts `[web] allow` names ("Web pages" below) |
 
 Every command (`mq.cmd`, `/docommand`, `/squelch`, a bind, `DoCommand`) is checked against the running code's
@@ -448,14 +448,24 @@ answers while HSMono, which runs MQ2Mono's programs such as E3Next, is loaded), 
 `GameTime`, `EverQuest` (`.GameState`, `.Server`), `MacroQuest` (`.Path[config]` and `.Path[resources]`:
 `scripts/config/` in Hailstone's folder, without a trailing separator, and a script's own `scripts/config/<script>/`
 (its `mq.configDir`) while a script asks; MQ's other folder names are NULL. `.Build`: MQ's build target, 4 for Emu.
-`.BuildDate`: the day the client was built, as an int, yyyymmdd. `.Version`: Hailstone's release version. Other
-members are `EverQuest`'s, as in MQ, so `.Server` is the server's name), `Hailstone` (the same members as
-`MacroQuest`),
+`.BuildName`: the build target's name, `Emu`. `.BuildDate`: the day the client was built, as an int, yyyymmdd. `.Version`: Hailstone's release version. Other
+members are `EverQuest`'s, as in MQ, so `.Server` is the server's name), `Hailstone` (the members of `MacroQuest`
+plus `.NativeNameplateManager`, a boolean that identifies clients with the built-in Nameplate Manager),
 `Heading[deg]`, `Int`, `Float`, `Bool`, `String`, `Select`, `Math`,
-`If`, `Range`, `LineOfSight[...]`, `Debuff` and `Debuff[pet]` (`.Count`, `.Poisoned`, `.Diseased`, `.Cursed`,
-`.Corrupted`: the counters on the player or the pet; `.Silenced`; [docs/scripting-reference.md](Scripting-Reference)), `Navigation`, `Stick`,
+`If`, `Range`, `LineOfSight[...]`, `Lua` (MQ2Lua's: `Script[name].Status`, `Dir`; [docs/scripting-reference.md](Scripting-Reference)), `Debuff` and `Debuff[pet]` (`.Count`, `.Poisoned`, `.Diseased`, `.Cursed`,
+`.Corrupted`: the counters on the player or the pet; `.Silenced`; [docs/scripting-reference.md](Scripting-Reference)), `Navigation` (and `Nav`), `Stick`,
 `MoveTo`, `MoveUtils` and `AdvPath` (below).
 Compiled plugins can add more.
+
+`${Hailstone.NativeNameplateManager}` expands to `TRUE` as soon as the client loads the script or plugin, including
+before character select. It reports that the build includes the manager regardless of whether custom plates are
+enabled. Compiled add-ons can use `ParseMacroData` and check for `TRUE`. The `read` capability and ordinary TLO
+policy still apply.
+
+Compiled add-ons can also test the `HAILSTONE_WORLD_NATIVE_NAMEPLATE_MANAGER` bit in `world_capabilities` after
+checking `HAILSTONE_HOST_HAS(host, world_capabilities)`. Active plugins with `ui` and `extend` can read the bit
+in a zone even when the server blocks the `Hailstone` TLO. The bit is available before any world render frame
+and is independent of the player's nameplate settings.
 
 The data types use MQ's member names and inheritance:
 
@@ -700,6 +710,7 @@ compiled plugin does. Each part needs the same capability as in a compiled plugi
 | `set_active(on)`, `set_flag(name, on)` | the switches: `wide_item_links`, `items_any_class`, `hide_any_class`, `aa_any_level`, `aa_train_all`, `augment_classes`, `research_classes`, `focus_classes`, `backstab_either_hand`, `solo_adventure`, `block_fast_camp` (`extend`) |
 | `set_player_classes(mask)`, `set_character_classes(name, mask)`, `set_pet_list{{spawn =, class =}}`, `set_vitals{max_hp =, ...}` | what the server knows (`extend`) |
 | `set_class_name(class_id, name [, short_name])` | the server's name and short name for a player class (1-16); see "Class names from Lua" below (`extend`) |
+| `register_class(class_id, name, short_name, like)` | a new player class (17-19) whose rules are stock class `like`'s (1-16); see "New classes" below (`extend`) |
 | `on_packet(stream, direction, opcode, fn)` | `fn(opcode, data)` for each such packet (`'world'` / `'zone'`, `'in'` / `'out'`, opcode 0 all): `true` drops it, a string replaces its data. At most 256 a script (each call adds one until the script ends; an error past them). Use `string.pack` / `string.unpack` for layouts (`packets`) |
 | `send_packet(stream, opcode, data)` | a packet to the server (`packets`) |
 | `ui_function(name, fn)`, `option{name, label, min, max, get, set}`, `menu(label, command)` | for its windows, as a compiled plugin's (`ui`); `hs.UI.plugins.Get("<script name>")`. A Lua social cannot call them (an error) |
@@ -740,6 +751,9 @@ it; extensions run in order. Only the world nameplate changes, not the target wi
 Bad input (see "Class names" below for the limits) is an error; nothing changes. The names go when the script
 stops, loses `extend`, or the session leaves the server. A script that names classes stays loaded after its main
 chunk returns.
+
+`register_class(class_id, name, short_name, like)` registers a new class the same way (see "New classes" below):
+`short_name` may be nil or `""`, and `like` 0 takes the script's class back. Bad input is an error.
 
 #### Game state tables
 
@@ -967,6 +981,16 @@ Host functions:
   `requires` another starts only while that one runs; this is how one that only `wants` another finds out
   ([docs/addons.md](Add-ons#dependencies) "Dependencies"). Needs no capability. Added later in ABI 4: test
   `HAILSTONE_HOST_HAS(host, addon_version)` first;
+- `host->hosted_addon_status(host->host, slot, name, why, size)` and
+  `host->hosted_addon_running(host->host, slot, name, 1 / 0)`: for a plugin that runs code of its own from a folder
+  its manifest offers (`hosts <slot> ...`; [docs/addons.md](Add-ons#hosted-add-ons) "Hosted add-ons"). Ask `hosted_addon_status` before each
+  load: `HAILSTONE_HOSTED_NOT_MANAGED` (the add-on manager did not install it there: a copy put in by hand, the
+  plugin's to decide), `HAILSTONE_HOSTED_MAY_LOAD`, or `HAILSTONE_HOSTED_MUST_NOT_LOAD` with the reason in `why` (the
+  player's Enabled switch, an unmet `requires`, the server's add-on policy, an unreadable record); -1 for a bad slot
+  or name. Report each load and unload with `hosted_addon_running`, so it counts as running for other add-ons'
+  `requires` and `addon_version` (0 when refused: a name the manager installed as another kind or elsewhere).
+  Everything a plugin reported stops running when it unloads. HSMono does both for its `apps/` scripts. Needs no
+  capability. Added later in ABI 4: test `HAILSTONE_HOST_HAS` for each first;
 - `host->world_placement_start`, `world_placement_get` and `world_placement_cancel`: a one-shot ground aim for the
   player (needs `ui` and `extend`; see "Mouse-aimed ground placement"). Added later in ABI 4: test
   `HAILSTONE_HOST_HAS` for all three first;
@@ -1196,6 +1220,8 @@ changes as a plugin. With the `extend` capability a plugin can:
     character select and the guild window;
   - `set_class_name(class_id, name, short_name)`: the server's name and short name for a player class (1-16) (class 1
     shown as "Vanguard", "VAN"); see "Class names" below;
+  - `register_class(class_id, name, short_name, like_class)`: a class past RoF2's 16 (17-19) that plays by a stock
+    class's rules; see "New classes" below;
   - `set_pet_list`: several pets, with their gauges and the focused pet;
   - `set_vitals`: the server's HP, mana and endurance in place of the client's formulas; the values also become the
     current points until the next update.
@@ -1252,6 +1278,36 @@ ABI 3, so test `HAILSTONE_HOST_HAS(host, set_class_name)` first. Lua:
 - **For interfaces.** Text the client gives a Lua UI already carries the names. An interface with its own class list
   asks `hs.ClassName(id [, short])` (`API.character.ClassName`, UI API 1.7) and keys a cache on
   `hs.ClassNamesRevision()` ([docs/ui-api.md](UI-API#class-names) "Class names").
+
+#### New classes
+
+`register_class(host, class_id, name, short_name, like_class)` is an extension past RoF2 for a server with more than
+RoF2's 16 player classes. Stock EQEmu has 16, so only a server changed to add classes sends a class past them; against
+a stock server nothing registers and nothing changes. Needs `extend`; added later in ABI 4, so test
+`HAILSTONE_HOST_HAS(host, register_class)` first. It returns 1, or 0 when refused. Lua:
+`hailstone.register_class(class_id, name, short_name, like)`.
+
+- **Ids.** 17, 18 and 19: the ids RoF2 leaves free below the guildmasters (20-35). A class past 19 cannot be
+  registered.
+- **Rules.** `like_class` (1-16) is the stock class whose rules the client uses for the new class wherever it tests a
+  class: the character sheet's formulas (HP, mana, endurance, regeneration, skill caps from `SkillCaps.txt` and
+  `BaseData.txt`), spell levels, songs, combat abilities, AAs, tracking, trainers, tradeskill containers, MQ's
+  `Spell.Level` and `Skill.MinLevel`, and other players' animations and role searches (`healer`, `tank`, ...). The
+  client never makes up a rule for the new class: what the plugin's hooks and setters (`spell_level_needed`,
+  `skill_gate`, `set_vitals`, `set_flag`, ...) do not answer follows the stock class.
+- **Hooks.** They are asked with the class the rules see (`like_class`), except `spell_level_needed`, which is asked
+  with the new class's own id, so a plugin can give the new class spell levels of its own (a spell file has
+  columns for 16 classes only). `get_player`'s `class_id` is the new id, its `visible_class` the stock one.
+- **Class masks.** The player's class mask (`get_player`'s `class_mask`, the item and AA checks) has the new class's
+  own bit (bit 16 for class 17) and its stock class's: an item or AA the server marks for either passes the client's
+  check. The server has the last word.
+- **What the player reads.** The name and short name show wherever the client names a class, as `set_class_name`'s
+  do: the windows, `/who`, chat, the multiclass list ("War/Spb"), MQ's `${Me.Class}` (`Class.ID` is the new id),
+  and character creation in the Lua interfaces, whose class list is the server's combinations. The stock character
+  creation layout has no button for a class past 16. The class's colour is its stock class's.
+- **Searches.** A spawn search and a `/who` class word take the new class's name and short name.
+- **Input and lifetime.** As `set_class_name`'s (a name 1 to 32 bytes, a short name 0 to 4; empty shows the name).
+  `like_class` 0 takes the caller's class back. Registering or taking back a class rebuilds the character sheet.
 
 #### What else a plugin can do
 
@@ -1459,7 +1515,8 @@ cursor still holds an item of that id (two items of one id look the same).
 
 - `/destroycursor <id>`: destroys the item on the cursor (OP_MoveItem to nowhere, as `/destroy` without its
   question). Never coin, never a bag (it may hold other items), never an item with a Keep mark, and only in a zone.
-  It does not refuse a real-estate item ([docs/unknowns.md](Known-Gaps)).
+  Never a real-estate item either (its RealEstateID, EQEmu's `unknowna4`, set, or a bag's content's): the
+  inventory's Destroy always asks about one (`CInventoryWnd::DestroyHeld` @0x692340, eqstr 5222).
 - `/stowcursor <id>`: puts the item on the cursor into the first free general slot, else the first bag with room
   that takes it, never a worn slot; "There are no open slots for the held item in your inventory." when there is none.
 
@@ -2036,6 +2093,68 @@ Call `tcp_recv` each pulse; that also sends what was waiting.
 - When the plugin loses `net` (a narrower policy, a lowered ceiling) its connections close; later `tcp_*` calls see
   -1.
 
+### WebSocket connections
+
+A plugin with the `net` permission also reaches a service that is only offered as a WebSocket (`ws://`, or
+`wss://` over TLS), through the system's own HTTP and TLS: the system's libcurl on Linux and macOS, WinHTTP on Windows,
+with the system's certificates. The client ships no TLS library for it. Added later in ABI 4: test
+`HAILSTONE_HOST_HAS(host, ws_open)` first. Shaped like the TCP calls, and nothing waits on the network:
+
+| Function | What |
+|---|---|
+| `ws_open(url)` | starts connecting without waiting: a handle above 0, or 0 when refused (no `net`, already `HAILSTONE_WS_MAX` = 4 handles not given to `ws_close`, closed ones included, not a `ws://` or `wss://` address, no WebSocket support on this system; the log says which) |
+| `ws_state(handle)` | 1 connected, 0 still connecting, -1 closed |
+| `ws_send(handle, data, size)` | sends the bytes as one binary message (size 0: an empty message; a NULL `data` sends nothing and returns 0) and returns the count, or -1 once closed. What the system cannot take yet (and what is sent while still connecting) waits in the client, up to `HAILSTONE_WS_SEND_MAX` (16 MiB) per connection; past that the call returns -1 and the connection closes ("the peer stopped reading"). One message is at most that size |
+| `ws_recv(handle, out, size)` | the bytes of the binary messages that arrived, as one stream: the count, 0 for nothing yet, -1 once closed with nothing left |
+| `ws_error(handle, out, size)` | why it closed, as text: the HTTP status of a refused upgrade, a certificate failure, the server's close code and reason, a dropped connection |
+| `ws_close(handle)` | ends it, with a normal close (1000) when it was open; unloading a plugin closes its others |
+
+- **Addresses.** `ws://` or `wss://`, a host name, IPv4 address or `[IPv6]` address, an optional port (80 and 443
+  without one) and an optional path and query. A user name or password in the address, a fragment (`#`), spaces and
+  other characters outside printable ASCII are refused, as is an address longer than 2048 bytes.
+- **The request.** A plain upgrade with a generic User-Agent, `Hailstone/<version>`: no `Origin` header, no cookies,
+  no subprotocol, nothing that identifies the player or the computer. A redirect is not followed: its status refuses
+  the upgrade like any other. For `wss://` the certificate and the host name are always checked against the system's
+  certificates; nothing turns that off. The connect, with the name's lookup, may take 10 s, and the lookup, connect,
+  TLS and upgrade together 20 s; the client enforces that itself, also against a server that accepts the connection
+  and never answers. On Windows WinHTTP bounds each phase rather than the whole: the lookup 10 s, each address's
+  connect 10 s, each send and receive of TLS and of the request 20 s. A handshake that has used up the 20 s by the
+  time its request is out fails then; otherwise the wait for the server's answer gets what is left of the 20 s.
+- **A handle that closed** still counts against `HAILSTONE_WS_MAX` until the plugin gives it to `ws_close`, as for
+  TCP: a plugin that drops a failed handle without closing it cannot open a fifth.
+- **Messages.** The plugin sends binary messages, one per `ws_send`. What arrives is read as a byte stream: message
+  boundaries are not kept, so a protocol that needs them frames its own (a length before each message, say). A text
+  message from the server closes the connection with an error (close code 1003), and none of its bytes are passed on.
+  The client answers the server's pings itself, with the ping's payload, as soon as no message of the plugin's is
+  half sent (a ping never cuts into one); pongs are ignored. So one large message delays the answer for as long as it
+  takes to send: 16 MiB over a 1 Mbit/s uplink is two minutes, longer than many servers wait for a pong. Cut a long
+  upload into smaller messages. A ping is read only while there is room to read
+  (below). On Windows WinHTTP answers pings itself; whether with the payload, and how its answer fits around a
+  message being sent, is not documented and not yet checked there ([docs/unknowns.md](Known-Gaps)).
+- **Holding back.** At most 4 MiB that arrived and the plugin has not read waits per connection. Then the client stops
+  reading from the network until `ws_recv` makes room, so a server that sends faster than the plugin reads is held
+  back by TCP itself; nothing is dropped.
+- **Threads.** Each connection runs on a thread of its own (three on Windows), so every call returns at once; the
+  calls themselves are for the client's thread, as all host functions. The first `ws_open` of a session loads the
+  system's libcurl, once, unless the updater or the add-on manager already did. Closing never waits, and the
+  connection ends at once, also while it connects, except during a name lookup when the system's libcurl was built
+  with a blocking resolver, and on Windows: there a close while connecting takes effect when the WinHTTP call it
+  lands in times out (the handshake's bounds above), and a message still being sent gets 1 s to finish before the
+  connection is cut (if WinHTTP ends the call when its handle is closed; [docs/unknowns.md](Known-Gaps)). `ws_close` returns at
+  once all the same, and the handle is free. At exit the client waits at most 1.5 s for connections still ending,
+  and leaves the rest behind.
+- **Where it is unavailable.** On Linux and macOS the system's libcurl must be 8.14.0 or later and list `ws` and
+  `wss` among its protocols (`curl --version`): 8.11 corrupts a large message under load, and 8.14.0 is the first
+  that lets the client answer pings itself. Without it `ws_open` returns 0 and the log says why. macOS's own libcurl
+  is older than that today. On Windows the connections use WinHTTP's WebSocket calls (Windows 8 and later). That
+  back end is built with MSVC and clang-cl and its tests run under Wine, but it has not yet run on Windows itself
+  ([docs/unknowns.md](Known-Gaps) lists what such a run must show). A build with the CMake option
+  `HAILSTONE_WINHTTP_WEBSOCKET=OFF` switches it off; `ws_open` then returns 0 on Windows.
+- **Rules.** As for TCP: `net` reaches any address, the server's `hailstone.cfg` grants it to the player's plugins only
+  when it says so, and when the plugin loses `net` its connections close and later `ws_*` calls see -1.
+
+Lua scripts (`mq`, `hs`) have no WebSocket calls.
+
 ### Plugin windows (ABI 2)
 
 A plugin's windows are Lua files in its folder, one set per UI pack:
@@ -2097,9 +2216,11 @@ if hs.remove_ui_contribution then hs.remove_ui_contribution('nameplate-settings'
 
 - `id` identifies a contribution within its owner. Calling `ui_contribution` again with the same ID replaces it.
   Unloading, deactivating or losing `ui` or `extend` removes the owner's contributions.
-- Omit `target` for a window notice. Stock Options also presents `section:display`, `section:graphics`,
-  `section:nameplates`, and `setting:<id>` for supported controls. The IDs are the setting keys the Options scripts
-  pass to `hs.UI.settings.Option`, such as `setting:render_scale` and `setting:target_plate_highlight`.
+- Omit `target` for a window notice. Stock presenters support `section:display`, `section:graphics`,
+  `section:nameplates`, and `setting:<id>` for supported controls. The IDs are setting keys such as
+  `setting:render_scale` and `setting:target_plate_highlight`. In Modern, the managers present the
+  nameplate section and the moved nameplate, buff, song and tell window settings. Keep registering
+  those contributions under `OptionsWindow` for both packs.
 - Set `disabled = true` for a supported individual control. Supply `text` for a custom explanation or omit it to use
   the stock one. Three rows are the player's way out of an add-on or a broken pack and are never disabled:
   `setting:upscaler` (an upscaler add-on), `setting:ui_name` (a UI pack, or one that stopped working) and
@@ -2485,12 +2606,17 @@ as `config_dir` for settings and logs.
 | `create` | the device made: instance, physical device, device, the one queue and its family, both `Get*ProcAddr`, and `HAILSTONE_UPSCALER_DEVICE_REACTIVE` when every frame will carry a reactive mask |
 | `resize` | render and view sizes, before the first frame and on change; the device is idle |
 | `evaluate` | each frame: record the upscale into the given command buffer (outside rendering) |
-| `destroy` | before the device goes, when `create` succeeded |
+| `destroy` | before the device goes, when `create` succeeded. The library is unloaded right after, so every thread the provider or its runtime started has ended when it returns |
+
+**The queue** given to `create` is the client's only one, and the client takes no lock on it. Vulkan requires a
+queue's use to be externally synchronized, so a provider submits to it only inside its own calls, on the render thread.
+A runtime that submits from a thread of its own needs a queue of its own making.
 
 **Device features** are set to `VK_TRUE` in a `VkPhysicalDeviceFeatures2` chained to the Vulkan 1.1, 1.2 and 1.3
 feature structs; a core feature goes in through its core field. An extension feature with no core field
 (`VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT`, which XeSS needs) goes in as the provider's own struct added to
-the chain, valid until `create`; the provider checks its support itself.
+the chain, valid until `create`; the provider checks its support itself. If the device cannot be made with what the
+provider adds (a feature or extension the driver refuses), the client starts again without the provider and logs why.
 
 A 0 or NULL from a required call, or an exception there, drops the provider; the client falls back to FSR 3.1
 (or its own temporal upscaler where the GPU cannot run FSR 3.1) and logs why. A failed `evaluate` drops it from

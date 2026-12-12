@@ -137,6 +137,10 @@ Short entries stay on one line.
   - Settle: a server-provided request identifier.
   - Native disables selectors during its ten-second guard. Hailstone deliberately allows choosing a pending category
     and sends only the latest after the previous reply.
+- **Request with no known group leader.** `trace` RoF2's leader test (`0x4209f0`) reads the group's leader without
+  checking it exists, so a group with no leader does not happen there. Hailstone can hold a group before the leader
+  is known. Now: refused with eqstr 5127, as for a member who is not the leader. Settle: a capture where the group
+  list arrives without its leader.
 - **Delayed offers.** `server` An offer carries no recruiter or request ID. After the eight-second wait expires and a
   new request is sent, a very late offer can be mistaken for the newer one.
 - **Leave replies on other servers.** `server`
@@ -168,10 +172,9 @@ Short entries stay on one line.
   - PR #5134 hard-caps its model and serializers at twelve, so its membership rule alone cannot enable 64.
   - Settle: a server that sends expanded rosters, and a live roster capture above twelve.
 - **Declining an invitation.** `server`
-  - Sends action 4, as RoF2 does (`Send_Opcode_0x7121` @0x668710). PR #5134 reads action 4 as a legacy camp
-    destruction; that is the server's to fix, since RoF2 sends the same.
-  - Unknown: a timed-out invitation sends nothing here; whether the original's dialog sends action 4 on its 100-second timeout is not traced.
-  - Settle: the confirmation dialog's timeout path (dialog type 0xc).
+  - Sends action 4, as RoF2 does (`Send_Opcode_0x7121` @0x668710), on no and on the dialog's 100-second timeout.
+    PR #5134 reads action 4 as a legacy camp destruction; that is the server's to fix, since RoF2 sends the same.
+  - Settle: a server that handles action 4 as a decline.
 
 ## Social and friends
 
@@ -356,6 +359,49 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
   - Unknown: the original appears to read one whenever bit 0x20 is set (`EQPlayer::UnSerializeSpawn`), and to treat
     only bit 0x04 as interactive.
   - Settle: a capture of a destructible spawn with a suffix, or the original's register use at `UnSerializeSpawn`.
+- **Plugins' WebSocket connections on Windows and over TLS.** `server`
+  - Now: the WinHTTP back end (`platform/websocket.cpp`) is written from Microsoft's documentation and is on
+    (`HAILSTONE_WINHTTP_WEBSOCKET=OFF` switches it off). It is built with MSVC and clang-cl and its unit tests run
+    under Wine, whose WinHTTP differs from Windows' in places ([docs/ci.md](CI-and-Local-Builds), "Problems the first runs showed" note 5);
+    it has not run on Windows itself. A run there (the websocket and native-plugin cases, and a plugin's `wss://`
+    connection to a real service) must still show:
+    - The cases with a ping that carries a payload, which check less or nothing under Wine: that Windows answers a
+      ping with its payload (RFC 6455 5.5.3; Microsoft's pages do not say), never loses the stream over one, and
+      keeps its own pong out of a `WinHttpWebSocketSend` running on the sender thread ("a ping in the middle of a
+      large upload").
+    - Whether WinHTTP answers a ping while no `WinHttpWebSocketReceive` is pending: the reader stops receiving while
+      the caller's receive buffer is full. Wine answers only inside a receive.
+    - "An upgrade that is never answered" ending near its 1 s with `ERROR_WINHTTP_TIMEOUT`, and how long a close while
+      connecting takes (expected: the rest of the handshake's 20 s, in WinHTTP's per-phase bounds). The wait for the
+      answer has its receive timeout and `WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT` set to what is left once the
+      request is out; whether Windows takes a change to them after `WinHttpSendRequest` is not documented (before it,
+      both are the whole 20 s).
+    - That closing a handle under a synchronous call does not crash or hang (`WsHandle::cancel`, as `http_get`'s
+      `Request`), and that it ends that call. Microsoft documents closing a handle as the way to end a call for
+      asynchronous requests only, says never to close a synchronous request's, and names `WinHttpWebSocketClose` as
+      what cancels a pending receive; Wine's ends neither. On it hang: a peer that never answers our close frame
+      (the reader's receive), and the caller closing while the sender is inside a `WinHttpWebSocketSend` to a peer
+      that stopped reading (a watcher thread gives the sender 1 s, then cancels; "closing while a send is stuck" is
+      only a WARN under Wine). Until a run shows it, such a worker may stay until the peer goes, outside the exit's
+      1.5 s wait.
+    - The timeouts after the upgrade: whether the WebSocket handle takes over the request's receive timeout (set to
+      none before `WinHttpWebSocketCompleteUpgrade`) or its own (Wine: a 30 s socket timeout that sends an
+      unsolicited pong and waits on), and whether a send to a peer that stopped reading ever times out.
+    - "A caller that does not read holds the peer back" with something left waiting on the server (Windows' loopback
+      buffers; a WARN under Wine).
+    - An IPv6 address (cracked by `WinHttpCrackUrl` as `http_get` does), and whether WinHTTP checks the server's
+      `Sec-WebSocket-Accept` (libcurl does not).
+  - The real fix for the closes that wait is WinHTTP's asynchronous mode (`WINHTTP_FLAG_ASYNC`, [docs/todo.md](To-Do)), where
+    closing the handle and `WinHttpWebSocketClose` are documented to end the calls at once.
+  - `wss://` is not unit tested on any platform (no certificates in the tests); on Linux a plugin's `wss://`
+    connection has run against a real service, with libcurl 8.23.0 only.
+    libcurl 8.14 to 8.22 were read in its source, not run. libcurl 8.16.0 alone cancels a running name lookup's
+    thread when a transfer is taken away during the lookup (dropped again in 8.17.0, whose source says it caused
+    hanging and resource leaks); with 8.16.0 a connection closed or timed out during a lookup meets that code, as
+    `http_get`'s cancel does. 8.16.0 was not run, and it is not refused.
+  - Settle: the unit tests run on Windows itself, and a plugin's `wss://` connection on Windows against a real
+    service. For 8.16.0: a run of the tests and of a close during a slow name lookup with that libcurl. For the
+    minimum: a run of the tests with libcurl 8.14.0.
 
 ## Updates
 
@@ -614,10 +660,12 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
 
 ## Combat, abilities and spells
 
-- **The target and pet windows' buff slot limit.** `trace`
-  - Now: `OP_TargetBuffs` and `OP_PetBuffWindow` entries for slot 97 or past it are ignored (`net::kMaxSpawnBuffSlots`,
-    EQEmu's RoF2 `NPC_BUFFS`), so a hostile packet cannot grow the lists. A stock server never sends more.
-  - Settle: the original's handler for these packets, which shows how many slots its target and pet windows take.
+- **A melee push while riding.** `player`
+  - Unknown: IWasHit (@0x5a07b0) adds a melee hit's force to the rider's own speeds, never the mount's; whether the
+    rider's speeds move it while seated was not traced (getting off copies the mount's speeds over them, @0x590510).
+  - Now: a mounted player is not pushed (`GameConnection::report_successful_hit`); on foot the push applies.
+  - Settle: the rider's per-frame physics while mounted in DoMainLoop, or a mounted player hit with force on a stock
+    server under the original client.
 - **A cure's counters after a fade.** `player` EQEmu fades a fully cured buff before the cure's landing OP_Action.
   - Now: the client skips its counter prediction for that type only when both arrive in the same network update (one `GameConnection::update`).
   - In different updates, the next debuff of that type shows fewer counters than the server holds (its icon stays;
@@ -635,8 +683,10 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
   - Now: OP_PlayerProfile's rest timer starts the downtime only (PcClient_ApplyPlayerProfileData @0x57a04a), as the
     original does, and the combat flag (+0x31bc) keeps its last OP_RestState value. A new login starts out of combat.
     Zoning while in combat leaves the crossed swords up until the next OP_RestState, if EQEmu sends none at zone-in.
-  - Settle: whether the original clears +0x31bc elsewhere on zoning (the PcClient constructor or the zone-in path), or a
-    capture of zoning while in combat against stock EQEmu.
+  - Unknown: no named function but the OP_RestState handler (PcClient_HandleRestState @0x578530) writes +0x31bc; the
+    PcClient constructor's memsets and unnamed functions were not checked.
+  - Settle: whether the original clears +0x31bc in the constructor or the zone-in path, or a capture of zoning while in
+    combat against stock EQEmu.
 - **Leadership purchase costs.** `player`
   - Now: RoF2's native progression (constructor `0x55d8e0`, next-cost getter `0x561750`): group Mark NPC costs 3/4/5,
     raid Delegate Main Assist (index 19) costs 6/7/8. Legacy EQEmu `zone/aa.h` charges 1/2/3 at index 0 and 6/6/6 at index 19.
@@ -744,11 +794,6 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
 - **Packets EQEmu may drop.** `player` `/dismount`, buff removal by the client and the toggled pet commands send packets
   EQEmu may drop (a pet command targeting the pet itself is ignored by the server).
 - **Hot buttons: small differences.** `player` Ranged attack, the AA window on right click and the key-map text placement differ slightly.
-- **Hot buttons: item links** `player` (type 12).
-  - Now: the item is found by its serial and, when no item has it, by the first with its item id (`game::hot_button_item_slot`).
-  - Unknown: how the original fills the record's item (+8) from the saved GUID and id. EQEmu gives items new serials in
-    each zone, so the id fallback is this client's.
-  - Settle: tracing the writes of the record's +8, and trying a saved link after zoning in the original against EQEmu.
 - **Hot buttons: dragging off an inventory slot.** `player`
   - The modern pack also makes an inventory slot's hotbutton when the left button drags off the slot, not only on the
     half-second hold (CInvSlotWnd::HandleLButtonHeld). The hold's length is taken as the right button's 500 ms.
@@ -942,16 +987,11 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
     client's prediction in place, as it would the original's; EQEmu then resends only the occupied slots.
 - **The item display's placeable and trophy lines.** `server`
   - The placeable line leaves out the "(of type: ...)" list the original adds from item instance fields EQEmu does not
-    send, and the line before it (0x6a06b0, a placed item's real estate).
+    send, and the line before it: 0x6a06b0, for a real-estate item (ItemBase_IsOrContainsRealEstateItem), appends
+    eqstr 5288 (no estate name) or 5289 (with it) and a number from the item summary's first virtual (not traced).
   - A trophy's benefit lines need the trophy tribute lists, which EQEmu does not send, so they never show.
   - Collectible, No Destroy and the trophy benefit id come from bytes EQEmu's RoF2 struct calls unknown (unknown37,
     unknown30), always 0 / -1 from a stock server.
-- **`/destroycursor <id>`** `server` (Hailstone's, for plugins; [docs/plugins.md](Plugins-and-Scripts)).
-  - Refuses coin, bags and an item whose id differs, and keeps the Keep marks.
-  - Does not refuse a real-estate item: RoF2's item data as EQEmu sends it marks none (SerializeItem in EQEmu's
-    common/patches/rof2.cpp writes the header's unnamed `unknowna4` as -1 for every item).
-  - Settle: knowing which item field, if any, marks a real-estate item on the cursor (from the original's item display
-    or real-estate code).
 - **Augment appearance-slot gating by game feature 0x15.** `player`
   - Now: the feature is treated as on for EQEmu accounts. The insert into a type-21 socket works live (2026-10-31).
   - Unknown: what the original reads for that feature on an EQEmu account (and so whether it would refuse with 5485).
@@ -985,28 +1025,23 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
   - **Catalog at zone-in.** Project Triune sends the catalog and its states at zone-in. The client drops them while the
     window is hidden, as the original does (0x1e9f to a hidden window sets +0x318, which 0x77a7 tests); the window's
     Ready brings both again.
-    - One session showed an empty window and was not logged, so whether the server failed to answer Ready then is not known.
+    - The states' and categories' receivers (0x6d8030, 0x6d9490) also refuse while +0x318 is set.
+    - One session showed an empty window and was not logged. The likeliest cause is the server not answering Ready
+      (0x356f) with the states (0x77a7); not confirmed.
   - **State 1 rows.** Shown but cannot be bought.
     - The original re-checks one every 2 s through the local player (vfunc +0x38, 0x57d9d0, read as "owns this lore
       item" from a neighbouring function's name) and sets it to 0 when that fails.
     - Now: left to the server's next state feed.
     - Settle: a capture of a state-1 row and the item it names.
-  - **Kind 3** (a quest-reward gate). The original refuses Buy (exe text @0x9f1368) when PendingRewardMgr is missing or
-    its pending rewards reached a cap.
-    - The stock pending manager is tracked, but the marketplace's cap and Inspect route (PendingRewardMgr 0x463c10)
-      are not connected. Kind 3 is bought as kind 0.
-    - Trace the native purchase gate and inspect route before binding these controls.
-  - **Popups.** For the zip-code and quest-reward popups, the original's callback (0x6d8570) is read for the purchase
-    answer (Results OK, then the buttons enabled). For the other popups this client only enables the window again and
-    stays on the page.
-  - **Open work:** the Alt modifier on MKPW_DetailsIcon's right click; 0x5f8920 → 0x5f84c0 after a wallet or result
-    (may send 0x7679); what the Results OK click's 0x88e060(1) does; the tree's starting state of a new branch (only the
-    toggle of "All Items" was read).
-  - **Catalog size.** Whether MarketplaceItemList::Parse (0x7f90e0) limits the count of a catalog (0x1e9f) is not
-    read. Now: a count over 10,000 refuses the catalog (Hailstone's limit against a flood of near-empty entries).
-    Settle: the parse loop's bound in the disassembly, or the largest catalog a server sends.
-  - **Shelf on reset.** The original's ResetView, SyncShelfToSelection and NavigateToEntry set the shelf to array[1]
-    ("Player Studio") while they highlight "All Items". This client uses "All Items" (a deliberate difference, [docs/mechanics.md](Mechanics)).
+  - **Kind 3 Inspect's answer.** Inspect on a kind 3 entry sends 0x6411 action 8 with the entry's id
+    ([docs/protocol/rof2-packets.md](Protocol-RoF2-Packets#reward-selection) "Reward selection"). PendingRewardMgr_HandleMessage (0x4656e0) has no case 8, so
+    what a server answers, if anything, is not known. Now: sent; a reply with action 8 is refused by the reward decoder
+    and logged. Settle: a capture from a server that sells kind 3 entries.
+  - **Open work:** what the Results OK click's 0x88e060(1) does (it writes the byte at +0x1da of the control at
+    wnd +0x678; that byte's reader is not traced); the tree's starting state of a new branch (only the toggle of "All
+    Items" was read).
+  - **Shelf on reset.** The original's ResetView and SyncShelfToSelection set the shelf to array[1] ("Player Studio")
+    while they highlight "All Items". This client uses "All Items" (a deliberate difference, [docs/mechanics.md](Mechanics)).
 - **Merchant sell price for a unit price outside int32** `trace` (a tiny, negative or NaN rate). `game::sell_value`
   gives 0x80000000, the x86 conversion's result. Settle: a capture with an odd merchant rate.
 
@@ -1028,12 +1063,6 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
 
 ## Achievements
 
-- **Four opcodes from EQEmu#5119.** `server`
-  - Taken from the server side of EQEmu#5119, not traced in the original client: 0xdab0 (catalog), 0x059d (state
-    snapshot), 0x171e (window), 0x675d (link request). Their packet layouts come from that PR too.
-  - Confirmed (tools/gen_opcodes.py): 0x6411, 0x6471, 0x47cb, 0x1665, 0x17f8.
-  - Now: a change to that server PR is followed here.
-  - Settle: finding each in the original's receive dispatch or senders, or a capture of the original client against that server.
 - **Traced in the original's receive dispatch (0x4c3250).** `server`
   - 0x618f (case 0x4d363a, handler 0x403b90) steps over its leading u32 unread, then reads the dense flag, count and
     states as decoded here.
@@ -1046,8 +1075,8 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
     definitions reload, and recomputes counts from them (0x403200). Hailstone clears them with a new catalog and waits
     for the next progress packet, which EQEmu#5119 sends after definitions and primary.
   - 0x28e0 (case 0x4c6d30, handler 0x402cd0) reads a C string of at most 64 bytes, the achievement id, the state with
-    counts and a u8, and hands them to the achievement window (0x611730).
-  - Open: what that window does with the trailing u8.
+    counts and a u8, and hands them to the achievement window (0x611730). The u8 is settled ([docs/protocol/rof2-packets.md](Protocol-RoF2-Packets)
+    "Achievement comparisons and links").
 - **Category badges.** `server` Resolved from their received XML animation names and installed atlas rectangles. This
   covers category art only; the earned-toast/individual-achievement icon selection below is a separate question.
 - **Live acceptance.** `server`
@@ -1056,15 +1085,11 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
     messages, link/share, comparison, zoning, reward delivery.
   - The host never runs criteria or grants locally.
 - **Reply identity.** `server`
-  - Comparison replies have no target id or catalog generation; link replies have no request nonce.
+  - Comparison replies have no target id or catalog generation; link replies have no request nonce. No RoF2 reply
+    carries one (0x059d's handler 0x4040e0 and 0x28e0's 0x402cd0 read none), so a wire nonce cannot settle this.
   - Now: local catalog epochs, spawn incarnations, one outstanding request and retired tombstones prevent reattributing
     a late reply. The 10-second timeout is host policy.
-  - Settle: a wire nonce, or a recorded original/server exchange.
-- **Clicked link refresh.** `server`
-  - The local-owner-only network refresh of a clicked link follows the owned server's contract; its native lookup
-    branch has not been independently traced.
-  - Nonlocal links show their received read-only snapshot. No selected-target or range gate is invented for links.
-  - Settle: a focused native link-click trace.
+  - Settle: a recorded original/server exchange showing how the original treats a late or duplicate reply.
 - **Completion toast.** `server`
   - Self completion uses Hailstone's overlay, with 500 ms fades and a 3-second hold.
   - Need a native comparison: exact toast layout/timing, the achievement icon resource mapping, and whether native
@@ -1115,6 +1140,8 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
 
 ## Characters and models
 
+- **The race change result's starting city.** `server` Handle_RaceChangeResult @0x4ba750 stores the reply's +8 at
+  the character's +0x295c; the client decodes it but keeps it nowhere. Settle: what reads +0x295c in the original.
 - **A material name in both the Luclin and the classic archives.** `trace` ([docs/formats/characters.md](Format-Characters#tints) "Tints").
   - Now: a Luclin body variant resolves to its Luclin definition, and only on a miss to a classic one of the same
     name (`CharacterTables::other_materials`).
@@ -1199,12 +1226,12 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
 - **Modern Hero's Forge.** `player`
   - Uses an armour-specific alias resolver and native normal/environment maps in modern lighting.
   - Need original-client comparison: fits across every race/gender, animation, preview and illusion/equipment transition.
+  - Some matching Forge shoulders and bracers intersect in the supplied meshes or in bent-arm poses. Compare visible
+    seams against the original client before changing the shared bone fitting or adding more set-specific corrections.
   - Unverified: EQGL v1/v2 scalar tails, and parameters supplied only by native shader defaults.
   - Layer overrides require matching properties in the base mesh.
   - A layer row whose base mesh is missing (a mixed install) is not followed: the piece keeps its direct model, plainly
     lit. What the live client shows then is not traced.
-  - The fifth armour word is kept, but explicit nonzero values are not substituted for primary Material in the dressing
-    rules. Settle that with a native comparison before changing robe visibility.
 - **Incomplete layer catalogs.** `player`
   - Some installed layer catalogs are incomplete: a black robe mapping can request `GENERIC_CLOTH_ROBE_BLACK` while the
     available modern layer is `GENERIC_ROBE_BLACK`.
@@ -1231,6 +1258,13 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
   - Unknown: how the original's ActorAnimation finds a borrowed track by name across the loaded WLDs, and whether it
     would lend the classic ELF's few shared bones. The "most bones" threshold is this client's.
   - Settle: tracing that lookup, or watching a Luclin human throw in the original.
+- **A Luclin model whose donor's Luclin model is off.** `trace` ([docs/research/animation-packs.md](Research-Animation-Packs)).
+  - Now: only the Luclin archives eqclient.ini turns on load. With `UseLuclinDarkElfMale=TRUE` and
+    `UseLuclinWoodElfMale=FALSE`, the Luclin dark elf male finds no clips from its donor (the Luclin ELM): 28
+    one-frame clips, and a T-pose (seen 2026-12-07 with a Project Lazarus eqclient.ini). DAF, HIF and HAF the same.
+  - Unknown: whether `ConfigureLuclinModels` loads a donor's `global<code>_chr` anyway, or the original shows the same
+    T-pose.
+  - Settle: `ConfigureLuclinModels` traced, or the original seen with that eqclient.ini.
 - **Race 127's IVM** `player` (the enchanter pet, [docs/formats/characters.md](Format-Characters)).
   - Now: a world click takes it through the spawn-size sphere a spawn without a model gets. In the nameplate depth test
     only its posed held items hide a plate.
@@ -1293,6 +1327,9 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
     dependency clears grass flicker).
   - Unverified: generated-tree LOD transitions, other GPUs' live sessions, Linux/macOS GPU rendering. The
     driver-internal cause of the grass artifact is not established.
+  - Actors and placed objects moved to the same shader sample mask (no fixed-function alpha-to-coverage) without a
+    failure seen on them: their shaders discard with that state on, close to the zone's failing combination. Not yet
+    checked on an RX 9070 XT: cut-out characters (Iksar skeletons, Chroma) and objects (fences, plants) at 2x and 4x.
   - The AO memory barrier in `VkContext::begin_overlay` repeats the depth image barrier before it (`frame_sync.h`), so
     by the spec it does nothing. The same change stopped zero-height lawn blades sending NaN (`shaders/lawn.vert`),
     the more likely cure. The client keeps the barrier.
@@ -1476,7 +1513,7 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
   - Now: `/import` loads the compatible window and chat layout through `UI.ini`. Pack-specific windows use their own placement.
   - Settle: confirm the equivalent windows and placement rules in each pack.
 
-- **Quest Journal and Quest Tracker** `player` (modern).
+- **Quest Journal and Quest Tracker** `player` (modern; the gamepad pack's HUD tracker and Shared page too).
   - Not checked live: quest updates across zoning, timed quest expiry, shared roster updates and membership actions,
     mouse move/resize.
   - The journal keeps the server's objective group boundaries as separators; a quest's groups are not labelled as numbered stages.
@@ -1595,19 +1632,17 @@ The experimental texture broker ([docs/graphics.md](Graphics) "Shared GPU textur
 Real estate is built to the original ([docs/protocol/rof2-packets.md](Protocol-RoF2-Packets) "Real estate") and tested with unit tests and against the mock server, not yet live against a server with housing (Project Triune).
 
 - **Not checked live.** `server` A live session settles the layouts the analysis could not pin down: the item row's
-  counters, the cost leaf's `sub`, and the record's f18, f28, f34 and f40, which Hailstone keeps but does not read.
-- **Area test.** `server` The original uses the player's position at PlayerZoneClient +0x284. Hailstone tests the
-  server-axis position (x, y, z); the axis order of +0x284 is not confirmed.
-- **Zone change reset.** `server` Where the original resets its manager on a zone change is not traced (0x5b1cf0 has no
-  function in the DB). Hailstone forgets everything but the owned-estate lists at each zone change and relies on the
-  server's arrival volley.
+  counters and the record's f18, f28, f34 and f40, which Hailstone keeps but does not read. (The cost leaf's `sub` is
+  the alternate currency's sub id: 0x5aa540 looks {currency, sub} up in the PC's point table, 0x7f7e70.)
+- **Area test.** `server` The original tests the point at player +0x284 (eqlib's LastCollision, stored Y, X, Z), not
+  the spawn's x, y, z. Hailstone tests the server-axis position (x, y, z); which axes the areas' matrices expect, and
+  who writes +0x284, are not traced.
+- **Areas across a zone change.** `server` The original's only `AreaManager::Clear` call is in the 0x49df handler, so
+  it may keep the last zone's areas until new ones arrive. Hailstone drops them at the zone change, which is safe (the
+  root is reset with them, so no stale area can match). Settle: a trace of the area manager's teardown between zones.
 - **RealEstate_CanPurchasePlot's bypass** `server` (the PC's vt+0x90, 0x5ad900) is read as the GM flag. Its
   feature-restriction-10 refusal for guild plots (0x5b5b90, a line built by 0x7dbc50) is not built; the server refuses
   such accounts instead.
-- **RealEstate_CanPurchasePlot's parent walks.** `server`
-  - Two walks up the parents (0x5b5b60 for a guild plot above, 0x5b5130 for the nearest neighborhood) stop after 10
-    steps, as the manager's other walks (FindChildAtPosition) do, so a parent cycle from the server cannot hang the client.
-  - Unknown: whether the original bounds these two. Settle: reading their loops.
 - **RealEstate_CanSellCurrentPlot.** `server` Only the owner (2), guild (8, 9) and guild permission 28 checks are built.
   Left to the server: 0x5b7fa0's other refusals (3, 5, 6, 7, 10..12), and the lines of code 83 (0x1228) and code 13
   (0x66bf), which 0x7dbd10 builds.
@@ -1624,28 +1659,22 @@ Real estate is built to the original ([docs/protocol/rof2-packets.md](Protocol-R
 - **Placement's area check and reply.** `server`
   - Uses the areas in the server's axis order, as occupancy does. The original asks with the actor's position and box;
     the axis order there is not confirmed.
-  - The 0x626e reply's three u8s and three u32s after the item index are kept but not understood.
+  - The 0x626e reply's three u8s and three u32s after the item index are kept but not used. Read from BeginPlacement
+    @0x558bb0 (only the first checked here): b1 goes to the session's +0x24 (0: no preview), b2 picks the preview's
+    source (the NPC spawn d3 for an NPC item, else the existing object), b3 makes d1 / d2 the integer screen x / y.
   - The placement shares the manager's 5 s pending timeout; whether it has its own is not traced.
 - **Placed objects.** `server`
-  - Whether an existing actor moves when an update for it arrives is not traced; Hailstone moves it to the new data.
   - The nearby NPC service click and housing-menu override need live checks for pets, merchants, and other services.
 - **Housing exports.** `server` Files use the records and summaries that have reached the client. Verify the loaded
   roster and guild access groups on a live housing server, including guild rank rules for edit permissions.
 - **Housing item text.** `server` The text-entry callback sends 352 bytes on 0x3c8b with action 2, the estate and item IDs at 8 and 12, a u32 value of 2 at 28 and text at 32. A server implementation is needed to confirm the action before connecting it to the Items window.
 - **The windows.** `server`
-  - Access edits are sent at once as the whole table on 0x3146; the original queues them (SendQueuedUpdates @0x747ed0, not traced).
   - "May manage" (0x4ff6c0 with 0xc) is read as "your own plot, or a GM". The opt-out and upkeep checks (0x5b09d0,
     0x5aee30) are left to the server.
 - **Item menu (0x21ec).** `server`
   - The menu forwards action codes and parameters. Server-side behavior for individual items needs live confirmation.
   - The request includes the item definition ID at +0x2f8. Confirm what servers use from this field.
-- **Wording.** `server`
-  - The text of the Store All / Pack / Unpack questions is not traced, so the windows use their own wording.
-  - The access groups' and permissions' names are this client's labels.
-  - The cost text is this client's own (PopulateCostCombo @0x74d240 not traced).
-  - An alternate currency's name is dbstr type 0x12 of its id, as the inventory's and the point merchant's lists read
-    it; whether real estate passes the same id is not traced.
-  - The plot window's title (the address, plus " (id)" for a GM) is a guess.
+- **Wording.** `server` The access groups' and permissions' names are this client's labels.
 - **The items window.** `server` Verify capacity counters and permission-based button states in a full yard,
   house, and crate, including when the estate contains items owned by different players.
 - **Guild halls.** `server` An instanced guild hall is the one whose zone word has bit 15 set, as the original tests it.
@@ -1673,10 +1702,30 @@ Real estate is built to the original ([docs/protocol/rof2-packets.md](Protocol-R
 - **`Spell.WillLandPet` past the pet's buffs.** `player` When the pet's buffs fill every slot from the first with no
   gap, the answer is the next slot + 1: the pet window's slot count (MQ's `GetMaxBuffs`) is not known, so a full pet bar
   is not noticed. Settle: the RoF2 pet window's buff count.
-- **`AltAbility[name]`'s rank.** `player` MQ asks the game for the ability's "level appropriate" rank
+- **`AltAbility[name]`'s rank, and `Spell.RankName`'s AAs.** `player` MQ asks the game for the ability's "level appropriate" rank
   (AltAdvManager::GetAAById with the player's level), which is not decoded. Now: the player's owned rank when they have
   one (the rank they cast), else the first rank the AA table holds. Settle: GetAAById's use of the level argument.
 
+- **`CursorAttachment` for the Actions window's attack and combat skill buttons, and an item's `Index`.** `player`
+  (`mq/tlo_game.cpp`) Hot buttons of types 1 (Melee / Range Attack) and 2 (a combat skill) give `Type` `COMBAT`, the
+  one attachment type no other button takes; the original's 0x54ee90, which turns an attachment type into a hot button
+  type, is not read for them. A held item's and money's `Index` is -1, and a non-stackable item's `Quantity` 1, where
+  MQ reads CCursorAttachment's own fields. Settle: 0x54ee90's table, and CCursorAttachment::AttachToCursor's index
+  and count for an item and for money.
+- **An item's spell blocks (`itemspell`) field by field.** `player` (`mq/tlo_game.cpp`) Each block's numbers are given
+  in eqlib's ItemSpellData::SpellData order, which is the wire's (EQEmu's ClickEffectStruct): spell, required level
+  (the second byte), effect type, caster level, charges, cast time, recast time (MQ's `TimerID`), recast type, the
+  last dword as `ProcRate` for every block, then the name and its trailing dword (`OtherID`). That
+  ItemClient_UnSerializeItem copies them in that order is not checked. Settle: the unserializer's spell-block reads.
+- **A bag's `FirstFreeSlot`, `ContentSize` and `SlotsUsedByItem` for an item that is not a bag.** `player`
+  (`mq/tlo_game.cpp`) MQ reads the item's held items, which for a common item may be its augment sockets; Hailstone
+  answers as for no places (-1, 0, 0). Settle: what ItemBase::GetHeldItems holds for a common item in RoF2.
+- **`Item.MerchQuantity`.** `player` (`mq/tlo_game.cpp`) The merchant's count is the item header's dword EQEmu calls
+  merchant_slot (its merchant count, 1 otherwise), as the merchant window reads it; which of ItemBase's MerchantSlot
+  and MerchantQuantity the original fills from it is not checked. Settle: the header's reads in the unserializer.
+- **`Me.Skill[name]`'s names.** `player` (`mq/tlo_game.cpp`) MQ matches a skill's name against its own `szSkills`
+  list; Hailstone against the game's names (eqstr, `GameConnection::skill_name`). Where the two spell a skill
+  differently, a name MQ takes may find nothing here. Settle: comparing MQ's `szSkills` with RoF2's eqstr skill names.
 - **`lfs.currentdir()` and lfs's file times** `player` ([docs/plugins.md](Plugins-and-Scripts#databases-and-files) "Databases and files").
   - Unknown: what MacroQuest's `lfs.currentdir()` answers in a script (the process's working folder, which is not
     checked), and whether scripts rely on `access` and `change` differing from `modification`.
@@ -1795,6 +1844,73 @@ Real estate is built to the original ([docs/protocol/rof2-packets.md](Protocol-R
 
 ## M2 models (the M2 models extension, [docs/m2-models.md](M2-Models))
 
+- **A chunked M2's newer emitter fields.** `player` (`assets/m2/m2.cpp` read_particles, [docs/formats/m2.md](Format-M2#particles) "Particles")
+  - Unknown: what the 16 bytes after an emitter's first 476 do (from version 272); where a compressed gravity's
+    sideways part should pull (flag 0x800000); and what the second and third textures of a packed texture field
+    (flag 0x10000000) add. No reference client reads these.
+  - Now: the 16 bytes are not read; the gravity is its pull down alone (the direction's z times its strength); the
+    first texture is drawn. A modified client's loader of these models does the same with gravity and textures.
+  - Settle: emitters of the newer kind compared, side by side, with a viewer that draws them as their own client does.
+- **Which EQ sound kind a creature's sound takes.** `player` (`assets/m2/m2_creatures.cpp` eq_kind_sounds;
+  [docs/m2-models.md](M2-Models#creature-sounds) "Creature sounds")
+  - Unknown: nothing to settle from the original: EQ's 44 kinds and a creature's CreatureSoundData sounds are two
+    clients' lists, and the match between them is Hailstone's choice, opt-in by a race block's `sounds = creature`.
+  - Now: loop, idle1 and idle2 (stand and fidgets), jump, hit1 to hit4 (injury), gasp1 and gasp2 (critical injury),
+    death and attack1 to attack3 (exertion) take the creature's; every other kind, and any of these the creature has
+    none of, is silent (a block's `sound_<kind> = eq` gives one back its EQ race's). A creature's loop sound is not
+    looped (the race has none then); the M2 file's own timed sound events are not read.
+  - Also: a CASC install's AnimationData rows give their fallbacks but not their flags (whether a fallback plays
+    backwards or held): the bits of a newer client's two flag words are not checked against 3.3.5's 0x10 and 0x20.
+  - Also taken without the original's code: a row's sounds are its CreatureDisplayInfo SoundID, else its
+    CreatureModelData SoundID (the field names WoWDBDefs gives; 1,205 of a stock folder's 24,262 rows give one of
+    their own).
+  - Settle: by ear, in game, against creatures whose sounds are known; a block's `sound_<kind>` changes any one.
+- **A CASC install's creature, item and spell looks from its DB2 tables.** `player` (`assets/m2/m2_creatures.cpp`
+  look_db2, `assets/m2/m2_models.cpp` entry_db2, `assets/m2/m2_spells.cpp` visual_db2; [docs/m2-models.md](M2-Models) "The
+  install's own tables")
+  - Found by matching (not documented for the current client): a spell look's SpellVisualEvent start events 1, 3,
+    6, 7 and 11 are its precast, cast, impact, state and channel kits. Of every stock 3.3.5 spell with a look, its
+    retail look's kits that share a model with a 3.3.5 slot's put 1 in the precast slot 5,639 times, 3 in the cast
+    slot 8,348, 6 in the impact slot 17,276, 7 in the state slot 4,937 and 11 in the channel slot 1,038, each far above
+    any other slot (a modified client's 3.3.5 tables give nearly the same).
+  - Unknown: the other start events (4 and 5, 8, 9 and 10, and rarer ones) and the TargetType values past 1 (the
+    caster): an impact's kit goes on the impact slot whatever its target; how the client chooses among a spell's
+    SpellXSpellVisual rows beyond the difficulty (priority, conditions) and among a missile set's rows; which of an
+    item's appearances and of a model or material resource's files the client draws; how a creature row's geosets
+    are given (CreatureGeosetDataID, CreatureDisplayInfoGeosetData); what a kit model's own scale does with its
+    effect's.
+  - Now: a spell look gives its precast, cast, impact, state and channel kits' models and its missile's model, no
+    sounds (retail's are Ogg files, not played); a spell's row of difficulty 0, else its first; a missile set's
+    first row; an item's appearance of modifier 0, else the first by order, and each resource's first file; a
+    creature row with no geosets; a kit model's own scale left out (noted in spell_visuals.txt).
+  - Settle: the other events and target types from a source that documents them, or more spells' kits compared
+    with them (tools/match_spell_events.py makes the counts above); the geosets from rows whose models' parts are
+    known.
+- **A chunked M2's bone files and names by listfile.** `player` (`assets/m2/m2.cpp`, [docs/formats/m2.md](Format-M2#chunked) "Chunked")
+  - Seen in a retail install: a player race's skeleton names them (`BFID` in the `.skel`, after `AFID`: the human
+    male's 2138400.skel names 22). A `.bone` file is a version (1), then `BIDA` (16-bit bone indices, 31 in
+    `humanmale_hd_03.bone`) and `BOMT` (that many 4x4 matrices). By the listfile's names they are per face (most of
+    its 3,470 are `character\<race>\<sex>\..._<n>.bone`). The centaurs' models and skeletons name none. A modified
+    client's loader does not read them.
+  - Unknown: which face option chooses which file, and how a matrix applies (replacing the bone's pose, or over it).
+  - Now: `BFID` bone files are not read; a loose folder's files named by their path are found only for skins
+    (`<name>00.skin`), not textures.
+  - Settle: with the character models: a face chosen in the reference data compared with its `.bone` file; then a
+    listfile for loose files named by path.
+- **How a shared skeleton merges its parent's.** `player` (`assets/m2/m2.cpp` merge_parent, [docs/formats/m2.md](Format-M2)
+  "Shared skeletons")
+  - Unknown: how the client merges a `.skel` file with its parent (`SKPD`): which sequence an inherited alias of a
+    sequence the child has plays, and what a track whose child and parent keys differ in interpolation does.
+  - Now: the child's sequences first, then the parent's it has not; an inherited alias of a sequence the child has
+    plays the child's; keys of another interpolation than the child's are not taken (that track at rest there).
+  - Settle: a child skeleton's inherited animations watched in the client, beside the same model here.
+- **A version 274 sequence's blend-out time.** `player` (`assets/m2/m2.cpp` read_animation)
+  - Unknown: how the out time (the high 16 bits of the old blend time) is used; 7 of 7,773 sequences checked have
+    one.
+  - Now: the in time is the blend time, used as version 264's is (the new sequence's, as it starts); the out time is
+    not read.
+  - Settle: a blend between two such sequences watched in a viewer that draws them as their own client does.
+
 - **An M2's size in a zone.** `player` (`assets/m2/m2_models.h`)
   - Unknown: what scale makes a reference data folder's model the size of the zone's own objects. Its models are in
     yards; its trees at scale 3 stand well over qeynos2's.
@@ -1826,6 +1942,13 @@ Real estate is built to the original ([docs/protocol/rof2-packets.md](Protocol-R
   - Now: only the keys from the last one out of order on are kept. In the patch archives checked, such tracks start
     with a few junk keys and then run in order; the base reference data folder has none.
   - Settle: such a model watched in the client, if the difference shows.
+- **An M2 .anim file made for another model.** `player` (`assets/m2/m2.cpp` read_m2_anim, `m2.h` kM2MaxAnimKey)
+  - Unknown: what the client does with an `.anim` file whose bone keys fit it but read as nonsense (1e38, NaN): one
+    archive's model with an earlier archive's `.anim` files. 708 such files in one folder of 59 patch archives.
+  - Now: a bone key that is not finite or past 1e16 refuses the file, leaving its sequence at rest. A reference data
+    folder's `.anim` keys reach about 16 and its models' own 2.7e12; the mismatched files' smallest largest key is
+    3.3e20. Keys in the model itself are not checked.
+  - Settle: such a model watched in the client; a real `.anim` with keys past 1e16 would mean raising the limit.
 - **An M2 sequence's bounds.** `player` (`assets/m2/m2.cpp` m2_pose)
   - Unknown: why about 2% of a reference data folder's poses (8,296 of 353,636) put a vertex outside the box the file
     gives their sequence. The worst stay out through the whole sequence, so they are likely props and geosets the
@@ -1891,6 +2014,12 @@ Real estate is built to the original ([docs/protocol/rof2-packets.md](Protocol-R
   - Now: 3 times its size (an M2 human some 2 tall, an EQ one 6), times its rows' and the block's scales, then EQ's
     height rules for the spawn.
   - Settle: a few races side by side with their EQ models in the model viewer; then perhaps a scale a race.
+- **M2 spell sizes.** `player` (`assets/m2/m2_models.h` kM2SpellToEqScale)
+  - Unknown: what scale makes an archive folder's spell models the size EQ's own spell effects are on EQ's spawns.
+  - Now: 10 times their size (the looks tried by eye needed it), and a kit's model offsets ten times as far, times
+    the stage's `<stage>_scale`; a pack's `spell_scale` (m2/assets.txt) in place of the 10.
+  - Settle: a few looks beside EQ's own effects of the same kind (a heal, a bolt, a nuke's landing) on the same
+    spawn in the model viewer.
 - **M2 item sizes.** `player` (`assets/m2/m2_models.h` kM2ItemToEqScale)
   - Unknown: what scale makes an archive folder's weapon or shield the size of EQ's items in EQ's hands.
   - Now: 2 times its size (every item tried by eye needed it), times the block's `scale`; a pack's `item_scale`

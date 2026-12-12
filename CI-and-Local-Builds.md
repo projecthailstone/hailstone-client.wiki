@@ -139,7 +139,11 @@ Each fix left behaviour unchanged; they explain rules in AGENTS.md.
 | MSVC under Wine (the release containers) | Now and then a large build stops with an internal compiler error (C1001, in `p0io.c`) and LNK1104 on an object, at a different file each time; the same build carried on passes | not a client fault; it came with 20 jobs, not with build.sh's default 8, and still comes at 8 (LNK1104 on 2026-12-06, on objects an earlier run built). `tools/docker/msvc_launcher.sh`, which runs every compile, link and static library (`msvc_lib.sh`) of `msvc_build.sh`, runs a command that stopped so up to 3 times in all; `tools/nightly.sh` also builds Windows with 8 and tries a failed package build once more |
 | MSVC under Wine | Now and then a compile stops with C1083, "Cannot open include file", on a header that is there (`game/swept_sphere.h`, `nav/nav_control.h`), a different one each time; the same build carried on passes | Wine bug [55200](https://bugs.winehq.org/show_bug.cgi?id=55200): cl.exe can miss a header in a folder named `-I/path` but not `-Iz:/path`. msvc-wine's wrapper writes `z:` into the command line only; `tools/docker/msvc_launcher.sh`, the compiler launcher `msvc_build.sh` sets, writes it into the response files too. It came again on an STL header (`format`, 2026-12-06), which cl.exe finds through `INCLUDE`, already `z:` paths, so `z:` is not the whole story: the launcher also runs a compile that stopped with C1083 up to 3 times in all |
 | MSVC under Wine (the release containers) | Once, compiles hung for good: the 2026-12-02 nightly waited 40 hours on three cl.exe, and the next night's never started | not a client fault. `msvc_build.sh` stops a build still going after `BUILD_TIMEOUT` (default 2h; a clean build takes 10 to 25 minutes); its container goes with it, and the nightly tries once more |
+| The release containers (`tools/docker/build.sh`) | The image build reinstalls Wine although nothing in its Dockerfiles changed, and fails when Ubuntu's snapshot server is down (502/503 on `snapshot.ubuntu.com`; the 2026-12-10 nightly, twice) | Docker's build cache had dropped the Wine layer, so the build had to fetch the packages again; the image itself was still there. A good image build stamps the image's ID and a hash of both Dockerfiles in `.docker/images/<service>`; `build.sh` builds an image only when it is missing or its stamp no longer matches (a Dockerfile changed; `REBUILD_IMAGES=1` builds anyway), so a night needs no packages from the network. When such a build fails, an image whose stamp still matches is used, and it says so |
 | MSVC under Wine | 33 shared-cache, mapped-archive and animation tests: the cache never mapped (note 4) | `platform/shared_file.cpp` accepts a LocalSystem entry beside the user's (note 4) |
+| MSVC and clang-cl under Wine | The WebSocket cases with a ping that carries a payload: data cut short, the connection closed, no pong (note 5) | not a client fault (note 5) |
+| MSVC and clang-cl under Wine | "an upgrade that is never answered ends at the handshake timeout" took 21 s, not 1 s, and failed with WinHTTP error 10060; in "closing while connecting..." the closed connection's worker went on waiting for the answer until the case's server went away | the wait for the upgrade's answer is bounded by `WINHTTP_OPTION_RECEIVE_RESPONSE_TIMEOUT` as well (Wine's WinHTTP uses only that one there), and 10060 (`WSAETIMEDOUT`, which Wine passes on instead of `ERROR_WINHTTP_TIMEOUT`) reads as a timeout. A close while connecting takes effect only when that wait times out, on Windows too ([docs/plugins.md](Plugins-and-Scripts)), so on Windows the case uses a 2 s handshake timeout and waits past it |
+| clang-cl under Wine | "a caller that does not read holds the peer back": the loopback took all 32 MiB, so the server had nothing left waiting (MSVC's run, on the same machine, kept some) | under Wine that check is a WARN; why it happens there and not natively is not known. The checks that count (the reader stopped at its limit, nothing lost) still hold |
 | Linux, Windows | CI set-up only (SDL3 dev packages; the glslang asset name and executable name) | see the workflow |
 
 Notes:
@@ -155,6 +159,15 @@ Notes:
    saw its own user-only folder as shared. SYSTEM passes file ACLs anyway; a Windows case in `shared_file_test.cpp`
    checks that a leaf granting Everyone is still refused. Wine also reports a DACL set on an existing folder from
    its Unix mode, so a test that needs one sets it when it creates the folder.
+5. Wine's WinHTTP (11.23, `dlls/winhttp/socket.c`, a synchronous WebSocket handle) answers a ping with an empty pong,
+   not the ping's payload, and leaves that payload unread: the next frame header is read from it, and with printable
+   text its reserved bits are set, so the receive fails with `ERROR_WINHTTP_INVALID_SERVER_RESPONSE` and the stream
+   is lost. A ping without payload works. It also sends that pong from the receiving thread without the lock its
+   asynchronous paths take, so a pong during a large send on another thread can cut into it. RFC 6455 5.5.3 asks
+   for the payload; Microsoft's pages say WinHTTP answers pings itself but not with what. Under Wine the case with a
+   ping between two messages sends an empty one, the idle-ping case checks only an empty one, and the cases with a
+   ping in a large upload or between a download's fragments check nothing (and `tools/docker/build.sh` leaves them
+   out). Only a run on Windows checks them there ([docs/unknowns.md](Known-Gaps)).
 
 ## Self-hosted build
 
@@ -480,6 +493,9 @@ tools/docker/build.sh all            # the three; --no-test after the platform s
 
 - The images are tagged `hailstone-compose-linux:24.04` (`-arm64`) and `hailstone-compose-msvc:24.04`, apart from
   the ones built by hand above.
+- An image is built only when it is missing or a Dockerfile changed since it was built (its stamp,
+  `.docker/images/<service>`), so a run needs nothing from Ubuntu's servers. `REBUILD_IMAGES=1` builds it anyway; a
+  newer apt snapshot (`APT_SNAPSHOT` in `linux.Dockerfile`) is a Dockerfile change, so it rebuilds both.
 - The Linux image has ccache, kept per platform in `.docker/ccache/<platform>` (ignored by git).
 - The MSVC image adds `wine32`. Without it `wineboot` can stop before Wine has a `TEMP` folder, and `cl` fails with
   D8037.
@@ -511,16 +527,21 @@ needs git, rsync and rootless podman, nothing else.
 #### Windows and other platforms
 
 - Windows uses an existing msvc-wine install, read-only: `MSVC_DIR`. By default that is `~/opt/msvc` when it has
-  `bin/x64/cl` (the install above), else `.docker/msvc`.
+  `bin/x64/cl` (the install above), else `.docker/msvc`, or `~/opt/msvc` when the checkout cannot hold symlinks (a
+  network share, such as a CIFS folder shared with Windows): MSVC's unpack is full of them.
   - With none there, `MSVC_ACCEPT_LICENSE=1` accepts Microsoft's license and downloads one into `MSVC_DIR`
     (`tools/docker/msvc_setup.sh`: msvc-wine pinned to a commit, MSVC to 17.14 and the SDK to 10.0.26100, as the
     release install has them). Without it the script stops.
-  - Wine's home is `.docker/wine-home`, one per checkout.
+  - Wine's home (`WINE_HOME`) is `.docker/wine-home`, one per checkout. When the checkout cannot hold symlinks it is
+    a folder of that checkout's own under `~/.cache/hailstone/wine-home/`.
 - The Windows tests run under Wine with Microsoft's runtime DLLs copied beside them. They leave out the cases that
   fail only under Wine:
   - the browser tests (Chromium does not run under Wine);
   - "cancelled ends a transfer stalled waiting for the answer" (above);
-  - "allow_url refuses an empty..." (Wine's WinHTTP reports another address to the check).
+  - "allow_url refuses an empty..." (Wine's WinHTTP reports another address to the check);
+  - the WebSocket cases with a ping in the middle of a large upload or between a download's fragments, which check
+    nothing under Wine (its WinHTTP breaks the connection on a ping with a payload, "Problems the first runs showed"
+    note 5).
 
   Run them on Windows by hand when a change touches the browser or `web/`, and for a release.
 - A file's time is turned into calendar time without MSVC's `clock_cast` (`core/file_time.h`): it goes through
