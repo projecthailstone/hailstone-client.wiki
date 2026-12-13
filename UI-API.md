@@ -21,6 +21,13 @@ Use dot calls. Methods are grouped by service (`session`, `character`, `inventor
 `tasks`, `achievements`, `map`, `scripts`, `plugins`, `pregame`, `gamepad`, ...). The full generated mapping is in
 [UI API Reference](UI-API-Reference).
 
+## Compatibility
+
+Both shipped packs share this catalog. Keep an existing module member's name, function or constant kind,
+arguments, return shape and units when extending it. Put incompatible behavior under a new name, document
+the migration and test the old entry with both packs. The catalog check in `tools/check_public_api.py` catches
+missing names and changes of kind. Behavioral compatibility still needs an executable test.
+
 ## Layout profiles
 
 API 1.12 adds `hs.UI.layoutProfiles`. It is available to interface code during a character session. `List()` returns saved
@@ -304,6 +311,11 @@ UI API 1.20 adds an optional tenth argument, `selectLabel`, to `hs.UI.map.DrawZo
 Pass true on a left-button release over the canvas after a click. With the toolbar open on the player's zone,
 the visible saved label under the pointer is selected for the toolbar, or an empty click clears the selection.
 This uses the label's drawn text and dot, respects the canvas clip and map filters, and leaves the return values unchanged.
+
+UI API 1.25 adds an optional eleventh argument, `selectCentre`. Pass true on a controller press to pick at the
+centre of the canvas on the visible active layer. The toolbar must be open on the player's zone. With labels
+on, this picks a saved label by its text or dot. With labels off, this adds the nearest line within reach to
+the selection. An empty press clears the selection. The centre takes precedence over a pointer release.
 
 ## Map overlays
 
@@ -906,10 +918,12 @@ target moves (it is a motion read), not when other spawns move.
 
 ## Achievement tracking
 
-UI API 1.22 adds the passive `hs.UI.achievements.Tracked(ids[, revision])` (flat `hs.AchievementTracked`).
+The passive `hs.UI.achievements.Tracked(ids[, revision[, expanded]])` (flat `hs.AchievementTracked`) was added in
+UI API 1.22. The optional expansion map is available from 1.26.
 Pass an array of stable unsigned 32-bit achievement IDs. It returns an opaque revision string and rows in the input
 order, with hidden or unavailable IDs omitted. For unchanged IDs, pass back the revision to reuse the last rows
-when the second result is nil. A new list of IDs must request fresh rows. Outside a character session it returns nil.
+when the second result is nil. Pass nil for the revision when the IDs or expansion choices change. Outside a character
+session it returns nil.
 
 Each row has `id`, `name`, `status`, `catalog_token` and the current zero-based `definition_index`. The token
 and index can open the detail with `achievements.Open`. A completed row carries only those fields so the client
@@ -917,6 +931,39 @@ can retire the pin. Other rows include `done` and `total` for known objective sa
 all counted objectives, and up to three unfinished `objectives` in browser order. Each preview objective has
 `text` and, when the count and goal are available, exact decimal strings `count` and `goal`. The read uses the
 player's own state even when a chat link or comparison is open.
+
+The `expanded` table maps achievement IDs to booleans. For example,
+`Tracked({42, 73}, nil, {[42] = true})` returns all counted objectives for 42 and the unfinished preview for 73.
+An expanded objective also has a boolean `done` from the server's satisfaction flag. The count alone never sets
+that flag. Repeated IDs share their expanded row within one result. Changing the view sends no request and
+leaves the selected achievement alone.
+
+## Shared Sell marks
+
+UI API 1.23 moves the Sell marks (what the merchant's Sell marked sells, `hs.SellJunk`) into the client, as the Keep
+marks are, so the Modern and gamepad packs share them. They are kept per character in `sell_items.txt`
+(`net/sell_items.h`, [docs/layout.md](Folder-Layout)). In `hs.UI.inventory` (flat names alike):
+
+- `ItemSellMarked(id)`: whether the item is marked Sell.
+- `SellMarkedItems()`: every marked item id, in id order.
+- `SetItemSellMarked(id, name, on)` and `SetItemsSellMarked({{id=..., name=...}, ...}, on)` (up to 4096, validated
+  whole first; `name` is optional and only for a person reading the file): they mark or unmark every copy. They return
+  true when the marks are kept for a character, false before one is in the world (the marks then last the session
+  only). A kept item is not marked Sell, and marking an item Keep takes its Sell mark off. Both need the actions
+  capability.
+- `ItemsRevision()` returns a third counter, the Sell marks', for a window's cache of them.
+
+The two reads are game reads of state no hit point update changes, so a cached HUD keeps a window that reads them
+until a mark changes. Before 1.23 each pack kept its Sell marks in its own settings (`items.<name>.junk`); each pack
+now folds that key into the client's marks the first time it reads them for a character and then empties it.
+
+## Players to reply to
+
+UI API 1.24 adds `hs.UI.chat.ReplyNames()` (flat `hs.ChatReplyNames`): the players who told you last, newest first
+(at most 50), the names the chat window's Reply to... menu lists, as a new array of strings; `{}` with no connection.
+A name from another server keeps its leading `[`, as the menu shows it. Unlike `CycleReply` it is a read: the
+reply keys' place in the list stays where it was. A cached HUD draws a window that reads it again when a chat line
+or another packet arrives (a game read of the chat and the other area), not on hit point updates.
 
 ## Adding a new client feature
 

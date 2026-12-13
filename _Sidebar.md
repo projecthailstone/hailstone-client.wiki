@@ -75,6 +75,7 @@
 **Development**
 
 - [CI and Local Builds](CI-and-Local-Builds)
+- [Stock Client Acceptance](Stock-Client-Acceptance)
 - [Extensions](Extensions)
 - [M2 Models](M2-Models)
 - [M2 Pack Guide](M2-Pack-Guide)

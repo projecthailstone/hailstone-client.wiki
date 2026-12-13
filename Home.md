@@ -81,6 +81,7 @@ These pages are built from the repository's `docs/` folder by `tools/sync_wiki.p
 ## Development
 
 - [Continuous integration and local builds](CI-and-Local-Builds)
+- [Stock client acceptance and soak](Stock-Client-Acceptance)
 - [Extensions](Extensions)
 - [M2 models](M2-Models)
 - [M2 texture packs: a guide](M2-Pack-Guide)
